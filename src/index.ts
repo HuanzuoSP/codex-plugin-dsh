@@ -1,11 +1,14 @@
 /** External DSH plugin that registers local Codex App Server as a native model provider. */
 
 import type { Context } from '@deepseek-ai/cordis'
+import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-attachment'
+import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-user-approval'
 import {
   CODEX_APP_SERVER_PROVIDER,
   CodexAppServerAdapter,
@@ -13,7 +16,7 @@ import {
 } from './adapter.ts'
 
 export const name = 'codex-plugin-dsh'
-export const inject = ['llm', 'subprocess', 'sessions', 'attachments']
+export const inject = ['llm', 'subprocess', 'sessions', 'agents', 'approval', 'attachments', 'commands']
 
 /** Deployment configuration for the local Codex CLI process. */
 export interface Config {
@@ -39,7 +42,9 @@ export const Config: z<Config> = z.object({
   executable: z.string().default('codex'),
   env: z.dict(z.string()).default({}),
   modelCacheMs: z.number().default(30_000),
-  catalogTimeoutMs: z.number().default(10_000),
+  // App Server startup can be slow on a cold Windows launch; this timeout
+  // covers process startup, initialize, auth lookup, and model pagination.
+  catalogTimeoutMs: z.number().default(60_000),
   turnTimeoutMs: z.number().default(10 * 60_000),
   disposeGraceMs: z.number().default(3_000),
   stderrMaxBytes: z.number().default(16_384),
@@ -80,10 +85,33 @@ function resolvedConfig(config: Config): AdapterConfig {
 export function apply(ctx: Context, config: Config): void {
   const adapter = new CodexAppServerAdapter(ctx, resolvedConfig(config))
   ctx.llm.registerAdapter([CODEX_APP_SERVER_PROVIDER], adapter)
+  ctx.effect(() => ctx.commands.register({
+    name: 'codex-usage',
+    description: 'Show the Codex account limits and credit balance',
+    handler: (invocation: CommandInvocation): Promise<CommandResult> => readUsageCommand(adapter, invocation),
+  }), 'codex-plugin-dsh: usage command')
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/end') adapter.closeSession(String(session.header.id))
   })
   ctx.effect(() => () => adapter.dispose(), 'codex-plugin-dsh: close active App Server turns')
+}
+
+async function readUsageCommand(
+  adapter: CodexAppServerAdapter,
+  invocation: CommandInvocation,
+): Promise<CommandResult> {
+  if (invocation.rawInput.trim().length > 0) {
+    return { kind: 'error', text: 'Usage: /codex-usage' }
+  }
+  try {
+    return { kind: 'success', text: await adapter.readUsage(invocation.signal) }
+  } catch (error: unknown) {
+    if (invocation.signal.aborted) return { kind: 'error', text: 'Codex usage request cancelled.' }
+    return {
+      kind: 'error',
+      text: error instanceof Error ? error.message : `Codex usage request failed: ${String(error)}`,
+    }
+  }
 }
 
 export { CODEX_APP_SERVER_PROVIDER, CodexAppServerAdapter }

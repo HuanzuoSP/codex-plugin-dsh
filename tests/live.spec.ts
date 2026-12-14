@@ -143,7 +143,7 @@ it.skipIf(!runImageGenerationLive)('returns a real App Server image generation a
     model: model!.id,
     messages: [
       createUserMessage({
-        source: { kind: 'plugin', plugin: 'dsh-skill-catalog' },
+        source: { kind: 'user' },
         content: [{
           type: 'text',
           text: '<system-reminder><available_skills><skill>chrome-devtools</skill></available_skills> Call the DSH skill tool only with an exact name from this catalog.</system-reminder>',
@@ -210,7 +210,6 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   if (call?.type !== 'tool-call') throw new Error('real App Server did not request the DSH echo tool')
 
   const assistant = first.message({
-    kind: 'model',
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
   })
@@ -220,7 +219,7 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
     isError: false,
   })
   const steeredContext = createUserMessage({
-    source: { kind: 'plugin', plugin: 'live-test' },
+    source: { kind: 'user' },
     content: [{ type: 'text', text: 'Reply with exactly DSH_STEER_OK and nothing else.' }],
   })
   const second = new BlockAssembler()
@@ -238,7 +237,6 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   })
 
   const firstFinal = second.message({
-    kind: 'model',
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
     replayState: second.replayState,
@@ -261,7 +259,6 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   if (inherited?.type !== 'tool-call') throw new Error('forked App Server thread did not retain the DSH echo tool')
 
   const inheritedAssistant = inheritedCall.message({
-    kind: 'model',
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
   })
@@ -280,7 +277,6 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
     'received:INHERITED',
   )
   const inheritedCompleted = inheritedFinal.message({
-    kind: 'model',
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
     replayState: inheritedFinal.replayState,
@@ -325,7 +321,6 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   if (changed?.type !== 'tool-call') throw new Error('forked App Server thread did not update its DSH tool catalog')
 
   const changedAssistant = changedCall.message({
-    kind: 'model',
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
   })

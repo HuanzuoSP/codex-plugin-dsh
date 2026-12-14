@@ -3,11 +3,12 @@
 import { extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import {
-  CallId,
   LlmAdapter,
   LlmError,
   ReasoningEffortId,
+  ToolCallId,
   type GenerateOptions,
   type LlmModelInfo,
   type LlmProviderInfo,
@@ -27,12 +28,15 @@ import { attachmentDataUrl, generatedImageBlock } from './images.ts'
 import {
   codexDynamicToolCall,
   codexDynamicToolResult,
-  codexDynamicTools,
+  codexDynamicToolsWithNames,
+  codexDynamicToolNameMap,
+  codexToolInstructions,
   codexToolSignature,
   type CodexDynamicToolCall,
   type CodexToolImageUrlResolver,
 } from './tools.ts'
 import { object, string, thrown } from './validation.ts'
+import { formatAccountUsage } from './usage.ts'
 
 /** Provider route registered in the existing DSH model catalog. */
 export const CODEX_APP_SERVER_PROVIDER = 'codex-app-server'
@@ -47,6 +51,21 @@ export const CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS = [
 ].join(' ')
 
 const WINDOWS_EXECUTABLE_ENV = 'DSH_CODEX_APP_SERVER_EXECUTABLE'
+
+function requestToolNames(options: Pick<GenerateOptions, 'messages' | 'tools'>): ReadonlyMap<string, string> {
+  const names = new Set((options.tools ?? []).map(tool => tool.name))
+  for (const message of options.messages) {
+    if (message.role !== 'assistant') continue
+    for (const block of message.content) {
+      if (block.type === 'tool-call') names.add(block.name)
+    }
+  }
+  return codexDynamicToolNameMap(names)
+}
+
+function dshToCodexToolNames(names: ReadonlyMap<string, string>): ReadonlyMap<string, string> {
+  return new Map([...names].map(([codexName, dshName]) => [dshName, codexName]))
+}
 
 /** Resolved process and timeout configuration owned by the plugin deployment. */
 export interface AdapterConfig {
@@ -153,6 +172,18 @@ interface ActiveCodexTurn {
   closing?: Promise<void>
 }
 
+interface McpApprovalPrompt {
+  readonly toolName: string
+  readonly reason: string
+  readonly auditReason: string
+}
+
+const MCP_APPROVAL_KIND_KEY = 'codex_approval_kind'
+const MCP_APPROVAL_KIND = 'mcp_tool_call'
+const MCP_APPROVAL_QUESTION_ID_PREFIX = 'mcp_tool_call_approval_'
+const MCP_APPROVAL_ALLOW = 'Allow'
+const MCP_APPROVAL_CANCEL = 'Cancel'
+
 /** Process invocation for one resolved Codex executable. */
 export interface CodexAppServerInvocation {
   readonly argv: readonly string[]
@@ -175,7 +206,7 @@ export function codexAppServerInvocation(
 ): CodexAppServerInvocation {
   const extension = extname(executable).toLowerCase()
   if (platform !== 'win32' || (extension !== '.cmd' && extension !== '.bat')) {
-    return { argv: [executable, 'app-server', '--stdio'], env }
+    return { argv: [executable, 'app-server'], env }
   }
   return {
     argv: [
@@ -186,7 +217,6 @@ export function codexAppServerInvocation(
       '/c',
       `%${WINDOWS_EXECUTABLE_ENV}%`,
       'app-server',
-      '--stdio',
     ],
     env: { ...env, [WINDOWS_EXECUTABLE_ENV]: `"${executable}"` },
   }
@@ -225,10 +255,14 @@ function recordValue(value: unknown): Record<string, unknown> {
     : {}
 }
 
+function auditLabel(value: string): string {
+  return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
+}
+
 function turnFailure(turn: Record<string, unknown>): Error {
   const error = turn.error
   const detail = error === undefined || error === null ? '' : `: ${messageText(error)}`
-  return new LlmError(`Codex App Server turn ended with status ${String(turn.status)}${detail}`, 'CODEX_APP_SERVER')
+  return new LlmError(`Codex App Server turn ended with status ${String(turn.status)}${detail}`, 'SERVER')
 }
 
 function contextWindowExceeded(turn: Record<string, unknown>): boolean {
@@ -358,6 +392,27 @@ export class CodexAppServerAdapter extends LlmAdapter {
     }
   }
 
+  /** Read the account's current Codex limits through the official App Server API. */
+  async readUsage(signal: AbortSignal): Promise<string> {
+    const operationSignal = combinedSignal(signal, this.config.catalogTimeoutMs)
+    const connection = await this.openConnection(process.cwd(), operationSignal, (method) =>
+      Promise.reject(new Error(`codex-plugin-dsh: unexpected App Server request during usage read: ${method}`)))
+    try {
+      await connection.initialize(operationSignal)
+      const account = await connection.request('account/read', { refreshToken: false }, operationSignal)
+      if (account.requiresOpenaiAuth === true && account.account == null) {
+        throw new LlmError('Codex login is required; run `codex login` on the DSH host', 'AUTH')
+      }
+      const usage = await connection.request('account/rateLimits/read', {
+        supportsLunaReserve: true,
+        excludeResetCreditDetails: false,
+      }, operationSignal)
+      return formatAccountUsage(usage)
+    } finally {
+      await connection.close()
+    }
+  }
+
   override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.provider !== CODEX_APP_SERVER_PROVIDER) {
       throw new Error(`codex-plugin-dsh: unexpected provider ${JSON.stringify(options.provider)}`)
@@ -382,10 +437,12 @@ export class CodexAppServerAdapter extends LlmAdapter {
       throw new Error('codex-plugin-dsh: the selected DSH session has no working directory')
     }
     const sessionId = String(options.sessionId)
-    const requestedToolSignature = codexToolSignature(options.tools)
+    const requestedToolSignature = codexToolSignature(options.tools, requestToolNames(options))
     let active = this.activeTurns.get(sessionId)
     if (active === undefined) {
-      active = await this.startTurn(options, sessionId, cwd)
+      const agent = this.ctx.agents.get(options.sessionId)
+      if (agent === undefined) throw new Error(`codex-plugin-dsh: live DSH agent for session ${JSON.stringify(sessionId)} is unavailable`)
+      active = await this.startTurn(options, sessionId, cwd, agent)
     } else {
       if (active.model !== options.model) {
         throw new Error('codex-plugin-dsh: the model changed while an App Server dynamic tool call was pending')
@@ -434,7 +491,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
             throw new Error(`codex-plugin-dsh: App Server returned invalid arguments for DSH tool ${JSON.stringify(call.tool)}`)
           }
           const index = active.nextBlockIndex++
-          const id = CallId(call.callId)
+          const id = ToolCallId(call.callId)
           yield { type: 'block-start', index, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index, id, name: call.tool, argumentsDelta: argumentsText }
           yield { type: 'block-end', index, block: { type: 'tool-call', id, name: call.tool, arguments: argumentsText } }
@@ -531,13 +588,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
           continue
         }
         if (method === 'error' && params.willRetry !== true) {
-          throw new LlmError(messageText(params.error), 'CODEX_APP_SERVER')
+          throw new LlmError(messageText(params.error), 'SERVER')
         }
         if (method !== 'turn/completed') continue
         const completedTurn = object(params.turn, 'turn/completed turn')
         if (contextWindowExceeded(completedTurn)) {
           if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-          yield { type: 'finish', reason: { kind: 'max-tokens' }, replayState: active.replayState }
+          yield { type: 'finish', reason: { kind: 'max-tokens' }, replayState: { response: active.replayState } }
           return
         }
         if (completedTurn.status !== 'completed') throw turnFailure(completedTurn)
@@ -546,7 +603,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (!active.finalOutput) throw new Error('codex-plugin-dsh: App Server completed without a final answer or image')
         if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-        yield { type: 'finish', reason: { kind: 'stop' }, replayState: active.replayState }
+        yield { type: 'finish', reason: { kind: 'stop' }, replayState: { response: active.replayState } }
         return
       }
     } finally {
@@ -558,6 +615,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     options: GenerateOptions,
     sessionId: string,
     cwd: string,
+    agent: Agent,
   ): Promise<ActiveCodexTurn> {
     const signal = combinedSignal(options.signal, this.config.turnTimeoutMs)
     const imageUrls = new Map<string, Promise<string>>()
@@ -569,10 +627,24 @@ export class CodexAppServerAdapter extends LlmAdapter {
       imageUrls.set(key, pending)
       return pending
     }
-    let history = await prepareCodexHistory(options.messages, CODEX_APP_SERVER_PROVIDER, resolveImageUrl)
-    const toolSignature = codexToolSignature(options.tools)
+    const names = requestToolNames(options)
+    const historyToolNames = dshToCodexToolNames(names)
+    let history = await prepareCodexHistory(
+      options.messages,
+      CODEX_APP_SERVER_PROVIDER,
+      resolveImageUrl,
+      false,
+      historyToolNames,
+    )
+    const toolSignature = codexToolSignature(options.tools, names)
     if (history.checkpoint !== undefined && history.checkpoint.toolSignature !== toolSignature) {
-      history = await prepareCodexHistory(options.messages, CODEX_APP_SERVER_PROVIDER, resolveImageUrl, true)
+      history = await prepareCodexHistory(
+        options.messages,
+        CODEX_APP_SERVER_PROVIDER,
+        resolveImageUrl,
+        true,
+        historyToolNames,
+      )
     }
     const availableTools = new Set((options.tools ?? []).map(tool => tool.name))
     const events = new ActiveTurnQueue()
@@ -588,11 +660,11 @@ export class CodexAppServerAdapter extends LlmAdapter {
         cwd,
         signal,
         (method, params) => {
-          if (method !== 'item/tool/call') return this.handleServerRequest(method, params)
+          if (method !== 'item/tool/call') return this.handleServerRequest(method, params, agent, signal)
           const response = Promise.withResolvers<unknown>()
           events.push({
             kind: 'dynamic-tool',
-            call: codexDynamicToolCall(params, availableTools),
+            call: codexDynamicToolCall(params, availableTools, names),
             response,
           })
           return response.promise
@@ -603,15 +675,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
       const isolationConfig = await this.isolationConfig(connection, signal)
       const dynamicTools = history.checkpoint?.toolSignature === toolSignature
         ? undefined
-        : codexDynamicTools(options.tools)
+        : codexDynamicToolsWithNames(options.tools, names)
       const threadResult = history.checkpoint === undefined
         ? await connection.request(
             'thread/start',
-            this.threadParams(options, cwd, isolationConfig, dynamicTools ?? []),
+            this.threadParams(options, cwd, isolationConfig, dynamicTools ?? [], names),
             signal,
           )
         : await connection.request('thread/fork', {
-          ...this.threadParams(options, cwd, isolationConfig),
+          ...this.threadParams(options, cwd, isolationConfig, undefined, names),
           threadId: history.checkpoint.threadId,
           lastTurnId: history.checkpoint.turnId,
         }, signal)
@@ -701,15 +773,17 @@ export class CodexAppServerAdapter extends LlmAdapter {
     cwd: string,
     isolationConfig: Record<string, unknown>,
     dynamicTools?: readonly unknown[],
+    toolNames?: ReadonlyMap<string, string>,
   ): Record<string, unknown> {
+    const baseInstructions = codexToolInstructions(options.system, toolNames ?? new Map())
     return {
       cwd,
       model: options.model,
-      approvalPolicy: 'never',
+      approvalPolicy: 'on-request',
       sandbox: 'read-only',
       config: isolationConfig,
       ephemeral: false,
-      ...options.system === undefined ? {} : { baseInstructions: options.system },
+      ...baseInstructions === undefined ? {} : { baseInstructions },
       developerInstructions: CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS,
       ...dynamicTools === undefined ? {} : { dynamicTools },
     }
@@ -819,6 +893,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
   private async handleServerRequest(
     method: string,
     params: Record<string, unknown>,
+    agent: Agent,
+    signal: AbortSignal,
   ): Promise<unknown> {
     switch (method) {
       case 'item/commandExecution/requestApproval':
@@ -827,11 +903,108 @@ export class CodexAppServerAdapter extends LlmAdapter {
       case 'item/permissions/requestApproval':
         return { permissions: {}, scope: 'turn' }
       case 'mcpServer/elicitation/request':
-        return { action: 'decline', content: null, _meta: null }
+        return this.handleMcpElicitation(params, agent, signal)
       case 'item/tool/requestUserInput':
-        throw new Error('codex-plugin-dsh: App Server requested interactive user input, which this adapter does not yet bridge')
+        return this.handleMcpApprovalQuestion(params, agent, signal)
       default:
         throw new Error(`codex-plugin-dsh: unsupported App Server request ${JSON.stringify(method)}`)
     }
+  }
+
+  private async handleMcpElicitation(
+    params: Record<string, unknown>,
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    // Codex's McpServerElicitationRequestParams serializes the request enum with
+    // `serde(flatten)`, so mode/_meta/message/requestedSchema normally sit beside
+    // serverName at the top level. Keep accepting the nested form for protocol
+    // implementations that wrap the elicitation payload.
+    const nestedRequest = params.request
+    const request = nestedRequest !== null && typeof nestedRequest === 'object' && !Array.isArray(nestedRequest)
+      ? recordValue(nestedRequest)
+      : params
+    const meta = recordValue(request._meta)
+    const schema = recordValue(request.requestedSchema)
+    const schemaProperties = recordValue(schema.properties)
+    if (
+      request.mode !== 'form'
+      || meta[MCP_APPROVAL_KIND_KEY] !== MCP_APPROVAL_KIND
+      || Object.keys(schemaProperties).length !== 0
+      || typeof meta.tool_name !== 'string'
+    ) {
+      return { action: 'decline', content: null, _meta: null }
+    }
+    const serverName = typeof params.serverName === 'string' ? params.serverName : 'MCP server'
+    const tool = typeof meta.tool_title === 'string'
+      ? meta.tool_title
+      : typeof meta.tool_name === 'string' ? meta.tool_name : 'tool'
+    const toolId = auditLabel(meta.tool_name as string)
+    const prompt: McpApprovalPrompt = {
+      toolName: `Codex MCP: ${auditLabel(serverName)}.${auditLabel(tool)}`,
+      reason: typeof request.message === 'string' ? request.message : `Allow ${serverName} to run ${tool}?`,
+      auditReason: `Codex MCP approval requested: server=${auditLabel(serverName)} tool=${toolId}`,
+    }
+    const outcome = await this.requestDshApproval(agent, prompt, signal)
+    if (outcome === 'allowed-once') return { action: 'accept', content: {}, _meta: null }
+    return { action: outcome === 'cancelled' ? 'cancel' : 'decline', content: null, _meta: null }
+  }
+
+  private async handleMcpApprovalQuestion(
+    params: Record<string, unknown>,
+    agent: Agent,
+    signal: AbortSignal,
+  ): Promise<unknown> {
+    const questions = Array.isArray(params.questions) ? params.questions : []
+    const candidates = questions.flatMap(value => {
+      const question = recordValue(value)
+      if (typeof question.id !== 'string' || !question.id.startsWith(MCP_APPROVAL_QUESTION_ID_PREFIX)) return []
+      const options = Array.isArray(question.options) ? question.options : []
+      if (!options.some(option => recordValue(option).label === MCP_APPROVAL_ALLOW)) return []
+      return [question]
+    })
+    if (candidates.length !== 1 || questions.length !== 1) {
+      throw new Error('codex-plugin-dsh: unsupported App Server user-input request; only a single MCP approval prompt can be bridged')
+    }
+    const question = candidates[0]
+    if (question === undefined || typeof question.id !== 'string') {
+      throw new Error('codex-plugin-dsh: App Server MCP approval prompt has no question id')
+    }
+    const questionText = typeof question.question === 'string' ? question.question : ''
+    const fallbackMatch = /^Allow (.+?) to run tool ["“](.+?)["”]\?$/i.exec(questionText)
+    const serverName = fallbackMatch?.[1]
+    const toolName = fallbackMatch?.[2]
+    const prompt: McpApprovalPrompt = {
+      toolName: serverName === undefined || toolName === undefined
+        ? 'Codex MCP tool call'
+        : `Codex MCP: ${auditLabel(serverName)}.${auditLabel(toolName)}`,
+      reason: questionText || 'Codex requested approval for an MCP tool call.',
+      auditReason: serverName === undefined || toolName === undefined
+        ? `Codex MCP approval requested: question=${auditLabel(question.id)}`
+        : `Codex MCP approval requested: server=${auditLabel(serverName)} tool=${auditLabel(toolName)}`,
+    }
+    const outcome = await this.requestDshApproval(agent, prompt, signal)
+    return {
+      answers: {
+        [question.id]: { answers: [outcome === 'allowed-once' ? MCP_APPROVAL_ALLOW : MCP_APPROVAL_CANCEL] },
+      },
+    }
+  }
+
+  private requestDshApproval(
+    agent: Agent,
+    prompt: McpApprovalPrompt,
+    signal: AbortSignal,
+  ): ReturnType<Context['approval']['request']> {
+    return this.ctx.approval.request({
+      agent,
+      toolName: prompt.toolName,
+      reason: prompt.auditReason,
+      displayReason: {
+        en: `Codex requests approval: ${prompt.reason}`,
+        zh: `Codex 请求审批：${prompt.reason}`,
+      },
+      signal,
+    })
   }
 }

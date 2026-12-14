@@ -4,7 +4,7 @@ import { codexAppServerInvocation } from '../src/adapter.ts'
 describe('codexAppServerInvocation', () => {
   it('executes a POSIX binary directly', () => {
     expect(codexAppServerInvocation('/opt/homebrew/bin/codex', { CODEX_HOME: '/tmp/codex' }, 'darwin')).toEqual({
-      argv: ['/opt/homebrew/bin/codex', 'app-server', '--stdio'],
+      argv: ['/opt/homebrew/bin/codex', 'app-server'],
       env: { CODEX_HOME: '/tmp/codex' },
     })
   })
@@ -24,7 +24,6 @@ describe('codexAppServerInvocation', () => {
         '/c',
         '%DSH_CODEX_APP_SERVER_EXECUTABLE%',
         'app-server',
-        '--stdio',
       ],
       env: {
         CODEX_HOME: String.raw`C:\Codex Home`,
@@ -35,7 +34,7 @@ describe('codexAppServerInvocation', () => {
 
   it('executes a native Windows binary directly', () => {
     expect(codexAppServerInvocation(String.raw`C:\Tools\codex.exe`, {}, 'win32')).toEqual({
-      argv: [String.raw`C:\Tools\codex.exe`, 'app-server', '--stdio'],
+      argv: [String.raw`C:\Tools\codex.exe`, 'app-server'],
       env: {},
     })
   })

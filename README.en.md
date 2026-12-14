@@ -63,6 +63,8 @@ Restart DSH Web using its original launch method; do not start a second instance
 
 A blank workspace initially uses the current default model. You can switch to Codex before sending the first message.
 
+Enter `/codex-usage` to view the Codex account's five-hour and weekly limits, reset times, and credits. The command reads the account through Codex App Server's `account/rateLimits/read` method; it does not start model inference or read or store authentication credentials. The result appears as a command response in the session.
+
 ## Update an installed plugin through DSH
 
 An installed copy does not need to be removed first. Send the following prompt to a DSH session with full host access:
@@ -106,7 +108,7 @@ Restart the existing DSH Web service after the update. A running process does no
 ## Requirements
 
 - Node.js `^22.19.0` or `>=24`
-- DeepSeek Harness `>=0.1.0-rc.5 <0.2.0`
+- DeepSeek Harness `>=0.2.3-alpha.4 <0.3.0`
 - A local Codex CLI `>=0.147.0`
 - A Codex account signed in through `codex login`
 
@@ -130,9 +132,9 @@ Codex CLI owns account authentication and product settings. The plugin does not 
 
 ## Current status
 
-The provider has been exercised on macOS against DeepSeek Harness `0.1.0-rc.5` source packages and `0.1.0-rc.6` published packages with Codex CLI `0.147.0`. A local bundle install, model discovery, the existing Web model selector, real image input, App Server image-generation output, DSH tool execution, continuation, extra context, and tool-catalog changes all pass against a real App Server.
+The plugin is adapted to the message, tool-call, and replay-state APIs in DeepSeek Harness `0.2.3-alpha.4`. This version has passed type checking, a production build, and entry-module loading; a real App Server conversation still needs verification on the target Windows DSH host.
 
-Windows batch-shim startup has unit coverage but still needs a real Windows host run before the first release. Current DSH `0.1.0-rc` packages may print a peer-dependency warning while installing their service packages; the plugin declares its runtime dependencies explicitly, and clean-profile GitHub installation, Web startup, model discovery, and real Codex turns have been verified despite that warning.
+Codex App Server is launched through the DSH subprocess service. The Windows batch shim and a real Codex turn need verification on the target Windows host. When installing a local checkout, run `pnpm install` in the plugin directory so runtime dependencies, including `@deepseek-ai/schemastery`, are present.
 
 ## Configuration
 
@@ -160,7 +162,7 @@ Installation activates the provider with safe defaults. A profile can override t
 - When App Server requests a dynamic tool in the `dsh` namespace, the plugin first emits an ordinary DSH `tool-call`. The DSH Agent Loop owns permission checks, scheduling, execution, and `tool/call` / `tool/result` logs. The next Provider step returns the result to the same still-running App Server turn; the plugin does not execute the tool a second time.
 - DSH image tool results return to Codex as dynamic-tool image output. Tool `additionalContexts` enter the active turn through `turn/steer` instead of being folded into the tool result.
 - An App Server thread retains its dynamic-tool catalog. Later turns with the same catalog fork from the checkpoint without retransmitting it. A changed catalog starts a new thread and rebuilds all importable history from durable DSH messages.
-- The DSH workspace is the App Server thread working directory, but App Server is pinned to a read-only sandbox and `never` approval. Codex-native shell, file mutation, Web, MCP, Apps, Plugins, view-image, and multi-agent capabilities are disabled or denied; those actions must use DSH tools.
+- The DSH workspace is the App Server thread working directory. App Server uses a read-only sandbox and `on-request` approval. Codex-native shell, file mutation, Web, MCP, Apps, Plugins, view-image, and multi-agent capabilities remain disabled or denied; if App Server emits an MCP tool approval request, the plugin forwards it to the active DSH Agent approval service. A DSH `never` policy rejects it without showing a prompt.
 - Native Codex image generation is the intentional exception. App Server performs it directly instead of routing it through the DSH tool loop.
 - DSH image attachments are verified by the attachment service and sent to App Server as inline data URLs, without relying on a shared local filesystem path.
 - Completed App Server image generations are saved as DSH image attachments and displayed as assistant images in the existing conversation. Image-generation availability depends on the selected Codex account, model, and App Server capabilities; no separate OpenAI API key is required in DSH.
@@ -170,8 +172,8 @@ Installation activates the provider with safe defaults. A profile can override t
 
 ## Known limitations
 
-- App Server `item/tool/requestUserInput` requests fail clearly because DSH interactive-question bridging is not implemented yet.
-- Reasoning blocks or assistant images produced by another provider cannot be imported into App Server. If a changed tool catalog requires a thread rebuild, prior Codex reasoning or assistant images also cannot be imported losslessly. The plugin fails clearly and asks for a new Session instead of dropping them.
+- Ordinary App Server form elicitation is still declined. `item/tool/requestUserInput` bridges only recognized Codex MCP tool approval questions; other interactive requests fail clearly. Whether a prompt appears is controlled by the active DSH Agent approval policy and approval UI.
+- Reasoning blocks from another provider are provider-private state and are skipped when switching providers or rebuilding a Codex thread; they are never imported as user-visible assistant text. Ordinary answers and tool history are preserved. Assistant images still cannot be imported into App Server, so that history remains an explicit failure case.
 - Configuration fields that App Server cannot honor (`temperature`, `maxTokens`, and `stop`) are rejected instead of being ignored.
 
 See [docs/architecture.md](docs/architecture.md) for ownership and protocol details.

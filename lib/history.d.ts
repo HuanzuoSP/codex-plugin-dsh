@@ -1,0 +1,42 @@
+/** DSH message history mapping and durable Codex thread checkpoints. */
+import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
+import type { RequestMessage } from '@deepseek-ai/dsh-llm';
+/** Replay data persisted on each successful DSH assistant message. */
+export interface CodexReplayState {
+    readonly kind: 'codex-app-server';
+    readonly version: 1;
+    readonly threadId: string;
+    readonly turnId: string;
+    readonly sessionId: string;
+    /** DSH tool catalog persisted by the App Server thread, absent on older plugin checkpoints. */
+    readonly toolSignature?: string;
+}
+/** App Server text input for the current turn. */
+export interface CodexTextInput {
+    readonly type: 'text';
+    readonly text: string;
+    readonly text_elements: readonly [];
+}
+/** App Server inline image input for the current turn. */
+export interface CodexImageInput {
+    readonly type: 'image';
+    readonly url: string;
+}
+/** Resolve one durable DSH image reference to an App Server-safe inline URL. */
+export type CodexImageUrlResolver = (attachment: ImageAttachmentRef) => Promise<string>;
+/** History work required before the current App Server turn starts. */
+export interface PreparedCodexHistory {
+    readonly checkpoint?: CodexReplayState;
+    readonly injectItems: readonly Record<string, unknown>[];
+    readonly turnInput: readonly (CodexTextInput | CodexImageInput)[];
+}
+/** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
+export declare function responseItems(messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, codexToolNames?: ReadonlyMap<string, string>): Promise<readonly Record<string, unknown>[]>;
+/**
+ * Split a DSH request into a pinned Codex checkpoint, completed history to import, and current user input.
+ * @param messages - Exact DSH provider message sequence for this request.
+ * @param provider - Registered Codex provider route.
+ * @param ignoreCheckpoint - Rebuild from DSH history instead of reusing a persisted Codex thread.
+ * @returns Work required to construct the matching App Server thread.
+ */
+export declare function prepareCodexHistory(messages: readonly RequestMessage[], provider: string, resolveImageUrl: CodexImageUrlResolver, ignoreCheckpoint?: boolean, codexToolNames?: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;

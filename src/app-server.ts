@@ -108,7 +108,7 @@ export class CodexAppServerConnection {
   /** Attach protocol listeners and perform the required initialize handshake. */
   async initialize(signal: AbortSignal): Promise<void> {
     this.transport.start()
-    object(await this.transport.request('initialize', {
+    await this.request('initialize', {
       clientInfo: {
         name: 'codex-plugin-dsh',
         title: 'Codex Plugin for DeepSeek Harness',
@@ -116,16 +116,20 @@ export class CodexAppServerConnection {
       },
       capabilities: {
         experimentalApi: true,
-        requestAttestation: false,
+        requiredHumanApproval: true,
       },
-    }, signal), 'initialize response')
+    }, signal)
     this.transport.notify('initialized', {})
     await this.transport.flush()
   }
 
   /** Send one typed-by-caller App Server request. */
   async request(method: string, params: object, signal: AbortSignal): Promise<Record<string, unknown>> {
-    return object(await this.transport.request(method, params, signal), `${method} response`)
+    try {
+      return object(await this.transport.request(method, params, signal), `${method} response`)
+    } catch (error) {
+      throw await this.transportFailure(error)
+    }
   }
 
   /** Send a best-effort interrupt for an active turn. */
@@ -159,5 +163,22 @@ export class CodexAppServerConnection {
     const read = this.child.collected.stderr?.readFrom(0)
     const text = read?.text.trim()
     return text === undefined || text.length === 0 ? '' : `: ${text}`
+  }
+
+  private async transportFailure(error: unknown): Promise<Error> {
+    const failure = thrown(error)
+    if (!failure.message.toLowerCase().includes('json-rpc input closed')) return failure
+
+    const outcome = await new Promise<Awaited<SubprocessHandle['done']> | undefined>((resolve) => {
+      const timer = setTimeout(() => resolve(undefined), 250)
+      void this.child.done.then(
+        value => { clearTimeout(timer); resolve(value) },
+        () => { clearTimeout(timer); resolve(undefined) },
+      )
+    })
+    const exit = outcome === undefined
+      ? ''
+      : `; process exited with code ${String(outcome.exitCode)} and signal ${String(outcome.signal)}`
+    return new Error(`${failure.message}${exit}${this.stderrSuffix()}`)
   }
 }

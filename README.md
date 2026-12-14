@@ -63,6 +63,8 @@ pnpm dsh plugin --profile web add /absolute/path/to/codex-plugin-dsh
 
 空白工作区会话最初使用当前默认模型；发送第一条消息前也可以先切换到 Codex。
 
+输入 `/codex-usage` 可直接查看 Codex 账户的 5 小时限额、周限额、重置时间和 credits。该命令通过 Codex App Server 的 `account/rateLimits/read` 读取账户数据，不会发起模型推理，也不会读取或保存认证凭据。结果以会话中的命令响应显示。
+
 ## 更新已安装插件：直接让 DSH 完成
 
 已经安装过插件时不需要先卸载。把下面这段话发给具有完整宿主机权限的 DSH 会话：
@@ -106,7 +108,7 @@ pnpm dsh plugin --profile web update codex-plugin-dsh
 ## 环境要求
 
 - Node.js `^22.19.0` 或 `>=24`
-- DeepSeek Harness `>=0.1.0-rc.5 <0.2.0`
+- DeepSeek Harness `>=0.2.3-alpha.4 <0.3.0`
 - 本地 Codex CLI `>=0.147.0`
 - 已通过 `codex login` 登录的 Codex 账户
 
@@ -130,9 +132,9 @@ Codex CLI 自己管理账户认证和产品设置；插件不读取或保存 API
 
 ## 当前状态
 
-目前已在 macOS 上使用 DeepSeek Harness `0.1.0-rc.5` 源码包、`0.1.0-rc.6` 发布包和 Codex CLI `0.147.0` 完成验证。本地 bundle 安装、模型发现、Web 端现有模型选择器、真实图片输入、App Server 图片生成回写，以及 DSH 工具调用、结果续跑、附加上下文和工具目录更新均已通过真实 App Server 测试。
+插件已适配 DeepSeek Harness `0.2.3-alpha.4` 的消息、工具调用和 replay-state API。此版本已通过类型检查、生产构建和入口模块加载验证；Windows 上的真实 App Server 对话仍需在目标 DSH 主机上复核。
 
-Windows 批处理 shim 启动已有单元测试，首个版本发布前仍需在真实 Windows 主机上运行一次。当前 DSH `0.1.0-rc` 安装 service package 时可能输出 peer-dependency warning；插件已显式声明运行时依赖，全新 profile 的 GitHub 安装、Web 启动、模型发现和真实 Codex 回合均已验证通过。
+Codex App Server 通过 DSH subprocess 启动。Windows 批处理 shim 及真实 Codex 回合需要在目标 Windows 主机上验证；安装本地 checkout 时，先在插件目录运行 `pnpm install`，确保运行时依赖（包括 `@deepseek-ai/schemastery`）已安装。
 
 ## 配置
 
@@ -144,7 +146,7 @@ Windows 批处理 shim 启动已有单元测试，首个版本发布前仍需在
     executable: codex
     env: {}
     modelCacheMs: 30000
-    catalogTimeoutMs: 10000
+    catalogTimeoutMs: 60000
     turnTimeoutMs: 600000
     disposeGraceMs: 3000
     stderrMaxBytes: 16384
@@ -160,7 +162,7 @@ Windows 批处理 shim 启动已有单元测试，首个版本发布前仍需在
 - App Server 请求 `dsh` namespace 中的动态工具时，插件先返回普通 DSH `tool-call`。DSH Agent Loop 负责权限、调度、执行和 `tool/call`／`tool/result` 日志；下一步 Provider 调用再把结果送回仍在运行的同一个 App Server turn。插件不会自己再执行一遍工具。
 - DSH 工具产生的图片结果会作为动态工具图片输出返回给 Codex；`additionalContexts` 会通过 `turn/steer` 进入同一个 turn，而不是被错误拼进工具结果。
 - App Server thread 保留动态工具目录。同一目录的后续回合直接从 checkpoint fork，不重复发送；目录变化时会创建新 thread 并从 DSH 持久消息重建可导入历史。
-- DSH 会话的工作区会成为 App Server thread 的工作目录，但 App Server 固定使用只读 sandbox 和 `never` approval。Codex 自带 shell、文件修改、Web、MCP、Apps、Plugins、view-image 和 multi-agent 能力会被关闭或拒绝；这些动作只能走 DSH 工具生态。
+- DSH 会话的工作区会成为 App Server thread 的工作目录，App Server 使用只读 sandbox 和 `on-request` approval。Codex 自带 shell、文件修改、Web、MCP、Apps、Plugins、view-image 和 multi-agent 能力仍会被关闭或拒绝；若 App Server 发出 MCP 工具审批请求，插件会将其交给当前 DSH Agent 的审批服务，DSH 策略为 `never` 时会直接拒绝且不弹窗。
 - Codex 原生 imagegen 是有意保留的例外，它由 App Server 直接完成，不进入 DSH 工具循环。
 - DSH 图片附件会先由 attachment service 校验，再以内联 data URL 传给 App Server；不依赖双方共享本地文件路径。
 - App Server 完成的图片生成结果会保存为 DSH 图片附件，并作为 assistant 图片显示在原有对话中。能否调用图片生成工具取决于当前 Codex 账户、模型和 App Server 能力，不要求在 DSH 中另配 OpenAI API Key。
@@ -170,8 +172,8 @@ Windows 批处理 shim 启动已有单元测试，首个版本发布前仍需在
 
 ## 已知限制
 
-- 尚未实现 DSH 交互问题桥接，因此 App Server 的 `item/tool/requestUserInput` 会明确失败。
-- 其他 provider 产生的 reasoning block 或 assistant 图片无法导入 App Server；工具目录变化而必须重建 thread 时，已有 Codex reasoning／assistant 图片也无法无损导入。插件会明确失败并要求新建会话，而不是静默丢弃。
+- App Server 普通表单 elicitation 仍会拒绝；`item/tool/requestUserInput` 仅桥接 Codex MCP 工具审批问题，其他交互问题会明确失败。审批是否弹窗由当前 DSH Agent 的审批策略与授权 UI 决定。
+- 其他 provider 产生的 reasoning block 属于 provider 私有状态，切换或重建 Codex thread 时会跳过，不会当作用户可见回答导入；普通回答和工具历史仍会保留。assistant 图片目前无法导入 App Server，因此遇到这类历史时仍会明确失败。
 - App Server 无法兑现的配置字段（`temperature`、`maxTokens`、`stop`）会被拒绝，不会被静默忽略。
 
 所有权和协议细节见 [docs/architecture.md](docs/architecture.md)。
