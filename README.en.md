@@ -170,6 +170,12 @@ Installation activates the provider with safe defaults. A profile can override t
 - Completed text, user-image, and tool history from another DSH provider is imported through App Server's `thread/inject_items` method when a session switches to Codex.
 - The App Server process is owned by DSH's subprocess service. One process may span several tool steps in the same DSH turn, and the process tree is terminated when the turn, Session, or plugin lifecycle ends.
 
+## Stopping tools and retrying requests
+
+Stopping a turn during tool execution or approval closes the App Server connection, cancels pending approvals and drops late RPC replies. Tool actions that already ran are not rolled back. Check their results before starting another request to avoid repeating work.
+
+The plugin reports recognized content refusals as `CONTENT_REFUSED`, which DSH excludes from retries by default. If you see `the current Codex turn has no user input`, check the first failure in the same turn. After a disconnect, a retry containing only tool results cannot resume the original request.
+
 ## Known limitations
 
 - Ordinary App Server form elicitation is still declined. `item/tool/requestUserInput` bridges only recognized Codex MCP tool approval questions; other interactive requests fail clearly. Whether a prompt appears is controlled by the active DSH Agent approval policy and approval UI.

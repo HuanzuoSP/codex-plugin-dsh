@@ -170,6 +170,12 @@ Codex App Server 通过 DSH subprocess 启动。Windows 批处理 shim 及真实
 - 会话从其他 DSH provider 切换到 Codex 时，已完成的文本、用户图片和工具历史会通过 App Server `thread/inject_items` 方法导入。
 - App Server 进程由 DSH subprocess service 管理；一个进程可以跨越同一 DSH turn 的多个工具 step，回合、会话或插件生命周期结束时会按进程树终止。
 
+## 停止工具调用与重试
+
+在工具执行或等待审批时点击停止，插件会关闭当前 App Server 连接，取消待处理的审批，并丢弃迟到的 RPC 响应。已执行的工具操作不会自动回滚。再次发起请求前，请先检查工具结果，避免重复执行。
+
+插件将识别出的内容拒绝标记为 `CONTENT_REFUSED`。DSH 默认不会重试这类错误。若出现 `the current Codex turn has no user input`，请先查看同一回合中首次失败的原因。连接丢失后，仅有工具结果的重试无法恢复原请求。
+
 ## 已知限制
 
 - App Server 普通表单 elicitation 仍会拒绝；`item/tool/requestUserInput` 仅桥接 Codex MCP 工具审批问题，其他交互问题会明确失败。审批是否弹窗由当前 DSH Agent 的审批策略与授权 UI 决定。

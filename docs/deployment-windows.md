@@ -82,6 +82,22 @@ for /f "delims=" %%F in ('dir /b /s /o-d "%LOCALAPPDATA%\OpenAI\Codex\bin\codex.
 4. 报 `AUTH` → 先在本机跑 `codex login`。
 5. 报 App Server 退出码 → 用同一路径手工执行 `<codex.exe> app-server` 看 stderr。
 
+## 停止工具时 Host 退出
+
+若日志同时出现 `ERR_STREAM_WRITE_AFTER_END` 和 `JsonRpcLineTransport.writeError`，先核对同一回合的工具结果和 `turn/end` 原因。若用户刚刚中止工具，检查当前 DSH profile 的插件链接是否指向刚构建的目录。另一个本地克隆的提交不会改变已加载的插件。
+
+在实际加载的插件源码目录运行以下 PowerShell 命令。首次使用新克隆时先执行 `pnpm install --frozen-lockfile`。
+
+```powershell
+pnpm run typecheck
+pnpm exec vitest run tests/shutdown.spec.ts
+pnpm run build
+```
+
+重启对应的 DSH Host 后，启动一个无副作用的长时间任务，点击停止，再发送新消息。确认原回合已中止、新回合能正常响应，并检查是否生成了新的 Host 崩溃日志。
+
+`node test-rpc-crash.mjs` 直接测试本地 SDK，绕过插件的写入保护。旧版 SDK 可能使该独立 Node 进程以退出码 1 结束。可传入另一份协议包的 `lib/index.js` 路径做对照。判断插件是否正确处理关闭时，请以插件回归测试和实际 Host 行为为准。
+
 ## 已知遗留项
 
 `package.json` 的 `engines.dsh` 仍是 `>=0.2.3-alpha.4 <0.3.0`，peerDependencies 也锁在 0.2.x，

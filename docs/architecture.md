@@ -38,6 +38,14 @@ An App Server `item/tool/call` request is held open. The adapter emits the call 
 
 DSH tool-result text and images map to App Server dynamic-tool output. Messages added by DSH after the tool result, including Tool Runtime `additionalContexts`, are sent with `turn/steer`. Multiple simultaneous App Server dynamic calls are serialized across DSH steps; no call is executed inside the adapter, and standard DSH tool events remain the only durable execution log.
 
+## Cancellation and connection failures
+
+The turn queue tracks each dynamic request from arrival through settlement, including requests delivered to a consumer that has yet to resume. On turn shutdown, the connection stops forwarding writes before the adapter aborts pending approvals and rejects outstanding tool requests. Older SDK versions may still serialize a result or an error after transport closure. A plugin-owned Writable discards those frames before they reach the child’s stdin.
+
+An abort can send a best-effort `turn/interrupt`. Cleanup does not depend on its acknowledgement. Repeated connection closes share one promise. Pipe errors, stdout EOF and unexpected process exits also initiate shutdown. Pipe error listeners remain until the pipes close to handle delayed write errors. Disposal cancels startup and waits for all tracked connections, including children already shutting down.
+
+The adapter classifies recognized policy refusals in terminal `error` and failed `turn/completed` events as `CONTENT_REFUSED`. DSH owns the retry policy. A completed checkpoint identifies a previous turn and cannot restore a pending JSON-RPC call after its child exits.
+
 ## App Server capability isolation
 
 App Server runs with a read-only sandbox and `on-request` approval. Per-thread configuration disables shell, unified exec, Web search, multi-agent, Apps, Plugins, view-image, and every MCP server visible in the effective Codex configuration. Developer instructions restrict remaining action requests to the `dsh` namespace and distinguish the DSH Skill loader from Codex host skills. A DSH `skill` call may use only names advertised by the DSH skill catalog; native Codex image generation is invoked directly instead of attempting to load `imagegen` from DSH. Command and file-change approval requests fail closed if App Server still emits one. Recognized MCP tool approval requests are forwarded to `ctx.approval.request()` for the live DSH Agent; only `allowed-once` is translated to an App Server approval. DSH's durable `approval/asked` event records the MCP server/tool identity without tool arguments, followed by `approval/decided` with the outcome. Rejection, cancellation, missing answerers, and service errors do not grant access. The DSH session's own approval policy still applies: `never` rejects without showing a prompt.
