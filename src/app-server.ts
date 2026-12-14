@@ -1,5 +1,6 @@
 /** Owned Codex App Server process and JSONL connection. */
 
+import { Writable } from 'node:stream'
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol'
 import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { object, thrown } from './validation.ts'
@@ -70,17 +71,49 @@ class NotificationQueue implements AsyncIterable<AppServerNotification> {
 export class CodexAppServerConnection {
   private readonly transport: JsonRpcLineTransport
   private readonly queue = new NotificationQueue()
-  private closing = false
+  private readonly stopped = Promise.withResolvers<void>()
+  private closing?: Promise<void>
+  private failure?: Error
+  private readonly onPipeError = (error: Error): void => this.fail(error)
+  private readonly onPipeClosed = (): void => this.fail(new Error('codex-plugin-dsh: App Server pipe closed'))
 
   constructor(
     private readonly child: SubprocessHandle,
     requestHandler: AppServerRequestHandler,
     private readonly observer?: AppServerConnectionObserver,
+    private readonly onClosed?: () => void,
   ) {
     if (child.stdout === undefined || child.stdin === undefined) {
       throw new Error('codex-plugin-dsh: App Server subprocess requires piped stdin and stdout')
     }
-    this.transport = new JsonRpcLineTransport(child.stdout, child.stdin)
+    const stdin = child.stdin
+    // Older SDKs can still serialize a reply after transport.close(). Keep the
+    // write barrier alive for those handlers, but detach it from the child.
+    const output = new Writable({
+      write: (chunk, _encoding, done) => {
+        if (this.closing) return done()
+        if (!stdin.writable || stdin.destroyed || stdin.writableEnded) {
+          this.onPipeClosed()
+          return done()
+        }
+        try {
+          stdin.write(chunk, done)
+        } catch (error) {
+          done(thrown(error))
+        }
+      },
+    })
+    output.on('error', this.onPipeError)
+    for (const pipe of [stdin, child.stdout]) {
+      pipe.on('error', this.onPipeError)
+      pipe.once('close', () => {
+        pipe.off('error', this.onPipeError)
+        this.onPipeClosed()
+      })
+    }
+    stdin.once('finish', this.onPipeClosed)
+    this.transport = new JsonRpcLineTransport(child.stdout, output)
+    child.stdout.once('end', this.onPipeClosed)
     this.transport.onRequest(requestHandler)
     this.transport.onNotification((method, params) => {
       const notification = { method, params }
@@ -93,20 +126,28 @@ export class CodexAppServerConnection {
         const error = new Error(
           `codex-plugin-dsh: App Server exited unexpectedly (code ${String(outcome.exitCode)}, signal ${String(outcome.signal)})${this.stderrSuffix()}`,
         )
-        if (this.observer === undefined) this.queue.fail(error)
-        else this.observer.failure(error)
+        this.fail(error)
       },
       error => {
-        if (this.closing) return
-        const failure = thrown(error)
-        if (this.observer === undefined) this.queue.fail(failure)
-        else this.observer.failure(failure)
+        this.fail(thrown(error))
       },
     )
   }
 
   /** Attach protocol listeners and perform the required initialize handshake. */
   async initialize(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    if (this.closing) throw this.failure ?? new Error('codex-plugin-dsh: connection closed')
+    const abort = (): void => this.fail(thrown(signal.reason))
+    signal.addEventListener('abort', abort, { once: true })
+    try {
+      await this.handshake(signal)
+    } finally {
+      signal.removeEventListener('abort', abort)
+    }
+  }
+
+  private async handshake(signal: AbortSignal): Promise<void> {
     this.transport.start()
     await this.request('initialize', {
       clientInfo: {
@@ -119,8 +160,13 @@ export class CodexAppServerConnection {
         requiredHumanApproval: true,
       },
     }, signal)
+    signal.throwIfAborted()
+    if (this.closing) throw this.failure ?? new Error('codex-plugin-dsh: connection closed')
     this.transport.notify('initialized', {})
-    await this.transport.flush()
+    await Promise.race([
+      this.transport.flush(),
+      this.stopped.promise.then(() => { throw this.failure ?? new Error('codex-plugin-dsh: connection closed') }),
+    ])
   }
 
   /** Send one typed-by-caller App Server request. */
@@ -128,7 +174,7 @@ export class CodexAppServerConnection {
     try {
       return object(await this.transport.request(method, params, signal), `${method} response`)
     } catch (error) {
-      throw await this.transportFailure(error)
+      throw this.failure ?? await this.transportFailure(error)
     }
   }
 
@@ -144,19 +190,42 @@ export class CodexAppServerConnection {
   }
 
   /** Terminate the managed process tree and wait until it is gone. Idempotent. */
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    const closed = Promise.withResolvers<void>()
+    this.closing = closed.promise
+    void this.shutdown().then(closed.resolve, closed.reject)
+    return closed.promise
+  }
+
+  private fail(error: Error): void {
     if (this.closing) return
-    this.closing = true
+    this.failure = error
+    this.queue.fail(error)
+    const closing = this.close()
+    this.observer?.failure(error)
+    void closing.catch(failure => console.error('codex-plugin-dsh: cleanup failed', failure))
+  }
+
+  private async shutdown(): Promise<void> {
+    this.stopped.resolve()
     this.queue.end()
     this.transport.close()
+    const { stdin } = this.child
     try {
-      this.child.stdin?.end()
-    } catch {
-      // Concurrent process closure leaves tree termination below authoritative.
+      if (stdin?.writable) stdin.end()
+    } catch (error) {
+      this.failure ??= thrown(error)
     }
-    this.child.terminate()
-    await this.child.waitForExit()
-    await this.child.done.catch(() => {})
+    try {
+      this.child.terminate()
+      await this.child.waitForExit()
+      await this.child.done.catch(() => {})
+    } finally {
+      stdin?.off('finish', this.onPipeClosed)
+      this.child.stdout?.off('end', this.onPipeClosed)
+      this.onClosed?.()
+    }
   }
 
   private stderrSuffix(): string {

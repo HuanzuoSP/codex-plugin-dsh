@@ -36,6 +36,9 @@ export declare class CodexAppServerAdapter extends LlmAdapter {
     private readonly config;
     private cachedModels;
     private pendingModels;
+    private readonly lifetime;
+    private readonly starting;
+    private readonly connections;
     private readonly activeTurns;
     constructor(ctx: Context, config: AdapterConfig);
     providerInfo(provider: string): LlmProviderInfo;
@@ -49,6 +52,7 @@ export declare class CodexAppServerAdapter extends LlmAdapter {
     private finishCloseTurn;
     /** Close an unfinished App Server turn after the owning DSH turn ends. */
     closeSession(sessionId: string): void;
+    private closeInBackground;
     /** Dispose every App Server process retained across DSH tool execution. */
     dispose(): Promise<void>;
     private threadParams;

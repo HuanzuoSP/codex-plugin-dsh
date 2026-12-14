@@ -16,12 +16,18 @@ export interface AppServerConnectionObserver {
 export declare class CodexAppServerConnection {
     private readonly child;
     private readonly observer?;
+    private readonly onClosed?;
     private readonly transport;
     private readonly queue;
-    private closing;
-    constructor(child: SubprocessHandle, requestHandler: AppServerRequestHandler, observer?: AppServerConnectionObserver | undefined);
+    private readonly stopped;
+    private closing?;
+    private failure?;
+    private readonly onPipeError;
+    private readonly onPipeClosed;
+    constructor(child: SubprocessHandle, requestHandler: AppServerRequestHandler, observer?: AppServerConnectionObserver | undefined, onClosed?: (() => void) | undefined);
     /** Attach protocol listeners and perform the required initialize handshake. */
     initialize(signal: AbortSignal): Promise<void>;
+    private handshake;
     /** Send one typed-by-caller App Server request. */
     request(method: string, params: object, signal: AbortSignal): Promise<Record<string, unknown>>;
     /** Send a best-effort interrupt for an active turn. */
@@ -30,6 +36,8 @@ export declare class CodexAppServerConnection {
     notifications(): AsyncIterable<AppServerNotification>;
     /** Terminate the managed process tree and wait until it is gone. Idempotent. */
     close(): Promise<void>;
+    private fail;
+    private shutdown;
     private stderrSuffix;
     private transportFailure;
 }

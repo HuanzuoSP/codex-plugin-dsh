@@ -110,6 +110,16 @@ type ActiveTurnEvent =
 
 class ActiveTurnQueue {
   private readonly values: ActiveTurnEvent[] = []
+  private readonly pending = new Set<PendingDynamicToolCall>()
+
+  request(call: PendingDynamicToolCall['call']): Promise<unknown> {
+    const response = Promise.withResolvers<unknown>()
+    const event = { kind: 'dynamic-tool' as const, call, response }
+    // Delivery to a waiting consumer and assignment to active.awaiting are separate microtasks.
+    this.pending.add(event)
+    this.push(event)
+    return response.promise.finally(() => { this.pending.delete(event) })
+  }
   private readonly waiters: Array<PromiseWithResolvers<ActiveTurnEvent>> = []
   private terminal: Error | undefined
 
@@ -126,9 +136,9 @@ class ActiveTurnQueue {
   fail(error: Error): void {
     if (this.terminal !== undefined) return
     this.terminal = error
-    for (const event of this.values.splice(0)) {
-      if (event.kind === 'dynamic-tool') event.response.reject(error)
-    }
+    this.values.length = 0
+    for (const event of this.pending) event.response.reject(error)
+    this.pending.clear()
     for (const waiter of this.waiters.splice(0)) waiter.reject(error)
   }
 
@@ -157,6 +167,7 @@ interface ActiveCodexTurn {
   readonly toolSignature: string
   readonly connection: CodexAppServerConnection
   readonly events: ActiveTurnQueue
+  readonly controller: AbortController
   readonly signal: AbortSignal
   readonly threadId: string
   readonly turnId: string
@@ -259,10 +270,19 @@ function auditLabel(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
+function providerFailure(value: unknown, prefix = ''): LlmError {
+  const error = recordValue(value)
+  const message = messageText(value) || 'Unknown App Server error'
+  const refused = error.codexErrorInfo === 'contentPolicyViolation'
+    || error.code === 'content_policy_violation'
+    || /this content was flagged for possible cybersecurity risk/i.test(message)
+  return new LlmError(prefix + message, refused ? 'CONTENT_REFUSED' : 'SERVER')
+}
+
 function turnFailure(turn: Record<string, unknown>): Error {
   const error = turn.error
-  const detail = error === undefined || error === null ? '' : `: ${messageText(error)}`
-  return new LlmError(`Codex App Server turn ended with status ${String(turn.status)}${detail}`, 'SERVER')
+  const status = `Codex App Server turn ended with status ${String(turn.status)}`
+  return error == null ? new LlmError(status, 'SERVER') : providerFailure(error, status + ': ')
 }
 
 function contextWindowExceeded(turn: Record<string, unknown>): boolean {
@@ -339,6 +359,9 @@ function catalogModel(value: unknown): CatalogModel | undefined {
 export class CodexAppServerAdapter extends LlmAdapter {
   private cachedModels: { readonly expiresAt: number; readonly models: readonly CatalogModel[] } | undefined
   private pendingModels: Promise<readonly CatalogModel[]> | undefined
+  private readonly lifetime = new AbortController()
+  private readonly starting = new Map<string, AbortController>()
+  private readonly connections = new Set<CodexAppServerConnection>()
   private readonly activeTurns = new Map<string, ActiveCodexTurn>()
 
   constructor(
@@ -442,7 +465,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
     if (active === undefined) {
       const agent = this.ctx.agents.get(options.sessionId)
       if (agent === undefined) throw new Error(`codex-plugin-dsh: live DSH agent for session ${JSON.stringify(sessionId)} is unavailable`)
-      active = await this.startTurn(options, sessionId, cwd, agent)
+      if (this.starting.has(sessionId)) throw new Error('codex-plugin-dsh: session is already starting')
+      const controller = new AbortController()
+      this.starting.set(sessionId, controller)
+      try {
+        active = await this.startTurn(options, sessionId, cwd, agent, controller)
+      } finally {
+        this.starting.delete(sessionId)
+      }
     } else {
       if (active.model !== options.model) {
         throw new Error('codex-plugin-dsh: the model changed while an App Server dynamic tool call was pending')
@@ -467,6 +497,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
           input: continuation.steerInput,
         }, active.signal)
       }
+      active.signal.throwIfAborted()
+      options.signal?.throwIfAborted()
       pending.response.resolve(continuation.response)
       delete active.awaiting
       active.blocks.clear()
@@ -477,12 +509,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
     try {
       for (;;) {
         const event = await active.events.next(active.signal)
+        active.signal.throwIfAborted()
         if (event.kind === 'dynamic-tool') {
           const { call } = event
-          if (call.threadId !== active.threadId || call.turnId !== active.turnId) continue
-          if (active.awaiting !== undefined) {
-            throw new Error('codex-plugin-dsh: App Server issued another dynamic tool call before DSH returned the first result')
+          if (call.threadId !== active.threadId || call.turnId !== active.turnId) {
+            event.response.reject(new Error('codex-plugin-dsh: tool call belongs to a different turn'))
+            continue
           }
+          if (active.awaiting !== undefined) {
+            const error = new Error('codex-plugin-dsh: App Server issued another dynamic tool call before DSH returned the first result')
+            event.response.reject(error)
+            throw error
+          }
+          active.awaiting = event
           if ([...active.blocks.values()].some(block => !block.ended)) {
             throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message')
           }
@@ -495,7 +534,6 @@ export class CodexAppServerAdapter extends LlmAdapter {
           yield { type: 'block-start', index, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index, id, name: call.tool, argumentsDelta: argumentsText }
           yield { type: 'block-end', index, block: { type: 'tool-call', id, name: call.tool, arguments: argumentsText } }
-          active.awaiting = event
           active.blocks.clear()
           active.nextBlockIndex = 0
           active.finalOutput = false
@@ -588,7 +626,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
           continue
         }
         if (method === 'error' && params.willRetry !== true) {
-          throw new LlmError(messageText(params.error), 'SERVER')
+          throw providerFailure(params.error)
         }
         if (method !== 'turn/completed') continue
         const completedTurn = object(params.turn, 'turn/completed turn')
@@ -616,8 +654,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
     sessionId: string,
     cwd: string,
     agent: Agent,
+    controller: AbortController,
   ): Promise<ActiveCodexTurn> {
-    const signal = combinedSignal(options.signal, this.config.turnTimeoutMs)
+    const signal = AbortSignal.any([
+      combinedSignal(options.signal, this.config.turnTimeoutMs),
+      controller.signal,
+      this.lifetime.signal,
+    ])
+    signal.throwIfAborted()
     const imageUrls = new Map<string, Promise<string>>()
     const resolveImageUrl = (attachment: ImageAttachmentRef): Promise<string> => {
       const key = String(attachment.attachmentId)
@@ -653,7 +697,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
     let connection: CodexAppServerConnection | undefined
     const observer: AppServerConnectionObserver = {
       notification: notification => { events.push({ kind: 'notification', notification }) },
-      failure: error => { events.fail(error) },
+      failure: error => {
+        events.fail(error)
+        controller.abort(error)
+      },
     }
     try {
       connection = await this.openConnection(
@@ -661,13 +708,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         signal,
         (method, params) => {
           if (method !== 'item/tool/call') return this.handleServerRequest(method, params, agent, signal)
-          const response = Promise.withResolvers<unknown>()
-          events.push({
-            kind: 'dynamic-tool',
-            call: codexDynamicToolCall(params, availableTools, names),
-            response,
-          })
-          return response.promise
+          return events.request(codexDynamicToolCall(params, availableTools, names))
         },
         observer,
       )
@@ -710,6 +751,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         toolSignature,
         connection,
         events,
+        controller,
         signal,
         threadId,
         turnId,
@@ -724,17 +766,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
         resolveImageUrl,
         onAbort: () => {
           connection?.interrupt(threadId as string, turnId as string)
-          void this.closeTurn(active)
+          this.closeInBackground(active)
         },
         blocks: new Map(),
         completedImages: new Set(),
         nextBlockIndex: 0,
         finalOutput: false,
       }
+      signal.throwIfAborted()
       signal.addEventListener('abort', active.onAbort, { once: true })
       this.activeTurns.set(active.sessionId, active)
       return active
     } catch (error) {
+      controller.abort(error)
       events.fail(thrown(error))
       await connection?.close()
       throw error
@@ -752,20 +796,29 @@ export class CodexAppServerAdapter extends LlmAdapter {
     if (this.activeTurns.get(active.sessionId) === active) this.activeTurns.delete(active.sessionId)
     active.signal.removeEventListener('abort', active.onAbort)
     const closed = new Error('codex-plugin-dsh: App Server turn closed before a pending DSH tool result was returned')
-    active.awaiting?.response.reject(closed)
+    const closing = active.connection.close()
+    active.controller.abort(closed)
     active.events.fail(closed)
-    await active.connection.close()
+    await closing
   }
 
   /** Close an unfinished App Server turn after the owning DSH turn ends. */
   closeSession(sessionId: string): void {
+    this.starting.get(sessionId)?.abort()
     const active = this.activeTurns.get(sessionId)
-    if (active !== undefined) void this.closeTurn(active)
+    if (active !== undefined) this.closeInBackground(active)
+  }
+
+  private closeInBackground(active: ActiveCodexTurn): void {
+    void this.closeTurn(active).catch(error => console.error('codex-plugin-dsh: turn cleanup failed', error))
   }
 
   /** Dispose every App Server process retained across DSH tool execution. */
   async dispose(): Promise<void> {
-    await Promise.all([...this.activeTurns.values()].map(active => this.closeTurn(active)))
+    this.lifetime.abort()
+    const results = await Promise.allSettled([...this.connections].map(connection => connection.close()))
+    const failed = results.filter(result => result.status === 'rejected')
+    if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'App Server cleanup failed')
   }
 
   private threadParams(
@@ -876,6 +929,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
       ? await this.ctx.subprocess.resolveExecutable('cmd.exe', this.config.env, signal)
       : undefined
     const invocation = codexAppServerInvocation(executable, this.config.env, process.platform, commandInterpreter)
+    this.lifetime.signal.throwIfAborted()
+    signal.throwIfAborted()
     const child: SubprocessHandle = this.ctx.subprocess.spawn({
       argv: [...invocation.argv],
       cwd,
@@ -887,7 +942,11 @@ export class CodexAppServerAdapter extends LlmAdapter {
       graceMs: this.config.disposeGraceMs,
       env: invocation.env,
     })
-    return new CodexAppServerConnection(child, requestHandler, observer)
+    const connection = new CodexAppServerConnection(child, requestHandler, observer, () => {
+      this.connections.delete(connection)
+    })
+    this.connections.add(connection)
+    return connection
   }
 
   private async handleServerRequest(
