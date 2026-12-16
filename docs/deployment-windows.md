@@ -21,7 +21,7 @@ Codex App Server (local) failed to load: subprocess-local: command "codex" was n
 
 而 Codex **桌面版（MSIX）** 的 CLI 位于带哈希的版本目录里，不加入 PATH：
 
-- `C:\Users\localhost\AppData\Local\OpenAI\Codex\bin\<hash>\codex.exe`
+- `C:\Users\<user>\AppData\Local\OpenAI\Codex\bin\<hash>\codex.exe`
 - 该路径记录在 `~/.codex/config.toml` 的 `CODEX_CLI_PATH`
 - `WindowsApps` 里只有 `codex-core-command-runner.exe`、`codex-chrome-native-host.exe` 之类别名，
   没有 `codex.exe`
@@ -35,7 +35,7 @@ Codex App Server (local) failed to load: subprocess-local: command "codex" was n
 - id: codex-app-server-provider
   name: codex-plugin-dsh
   config:
-    executable: 'C:\Users\localhost\AppData\Local\OpenAI\Codex\bin\79f2a96ec42073e9\codex.exe'
+    executable: 'C:\Users\<user>\AppData\Local\OpenAI\Codex\bin\<hash>\codex.exe'
 ```
 
 要点：
