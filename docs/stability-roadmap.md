@@ -97,3 +97,34 @@ M1 先确定事件字段，M2 可据此开发。M3 打包可与 M2 并行。M4 �
 - M3 的打包入口位于 dsh-codex-agent 提交 `5ebf6b4` 的 scripts/dsh-portable。候选包 `m3-UqEXzW` 在本机校验 13,940 个文件，通过隔离 Host 冷启动、UCRT64、一次回环压缩、同线程恢复和只读拒写。该包使用原版桌面归档，不能用于验证 M2。尚未在无源码的独立 Windows 主机验证。
 - M4 隔离回退演练任务 `bash-696ec216709840ce`，临时清单指纹 `a82a55d0184b126f6e68902028dcd79f4591c2be36eebdaf28fd039a4f9d38c9`。用 scripts/rehearse-upgrade.mjs 在合成 B4 配置上切换两个插件、CLI 路径和锁文件，候选 Host 两次启动成功，回退后旧 Host 两次启动成功，标记仍只有一个 x。未触碰正式配置。三会话对比见[并发记录](concurrent.md)。
 - M5 入口及复现参数见[版本矩阵](compat.md)，提交 `36d1fc7`。单元测试 2 项，离线矩阵 14 项通过。每次更换候选需重新生成指纹，不能套用以前的通过结论。
+
+## 最终组合的隔离验证（尚未发布）
+
+本机候选目录为 `D:/codex/dsh-codex-agent/tmp/m3-0Bwph4/portable`，包含未签名测试桌面。不要用此目录替代正在运行的桌面。清单记录组装时的仓库状态，源码提交与二进制之间还需以构建记录和文件指纹核对。
+
+| 验证对象 | 证据 | 结论 |
+|---|---|---|
+| 等待事件恢复 | seam `ce69dcb1ef`，packages/goal/goal-round-driver/tests/host-smoke.md | 修正会话事件目录，263 项测试通过。首次启动无模型请求，重启并显式恢复后，工具恢复及 10 次额外通知只触发一次请求。该探针使用本地计数模型，真实工具发起等待另测 |
+| 整包校验 | 任务 bash-635c3aff73044a52，manifest SHA-256 `59c46568c22297b7340a9722617d100f7cc67db6f3669db7a3f5b21efabe7dbe` | 13,940 个文件一致。合成配置迁移、可写、压缩、Host 重启、只读拒写均通过 |
+| 真实 Electron 短测 | 同任务，测试指纹 `c804169e3164e5662e720bb51a01971eb398db4353969b90c996f4dfd3d371de` | 2 轮、2 对回执、1 次真实压缩、1 次 Electron 重启。同线程且仅开放 echo |
+| 回退演练 | bash-3a5f12f42bd14c33，状态文件摘要 `34bef45e392643103904a66525d6778f46c5802f118cb69db197d9fb9b2d3606` | 新桌面 Host 两次启动、还原旧配置后旧 Host 两次启动均通过。旧进程未读新会话 |
+| 兼容性复测 | bash-6771956528e34fec，插件 lib 摘要 `301e7836e760a2ec8633d7e2bfd52a7a52f1e3131096469088ed7fd22e4d1f91` | 五组 14 项全部通过。当前和 B4 使用同一 CLI 版本 |
+| 200 轮 | bash-9999de66771842db，包的上级目录 stress-200-wqOVQO.jsonl | 已启动，按最终日志验收 |
+
+### 重现步骤
+
+从插件仓库用 Windows Node 24 运行。将 DSH_RELEASE_ROOT 指向已核验的独立包，DSH_SEAM_ROOT 指向 seam 仓库。验证脚本和清单哈希后再执行。真实模型测试会使用现有 Codex 订阅，创建独立会话与新线程。不要在结果不确定时自动重复长测。
+
+```bash
+export DSH_UNPACKED="$DSH_RELEASE_ROOT/desktop"
+export DSH_MSYS_ROOT="$DSH_RELEASE_ROOT/msys2-dsh-fresh"
+export DSH_PLUGIN_CANDIDATE="$DSH_RELEASE_ROOT/codex-plugin-dsh"
+export RECOVERY_CODEX_EXE="$DSH_RELEASE_ROOT/dsh-recovery/x86_64-pc-windows-msvc/release/codex.exe"
+export CODEX_HOME="$(cygpath -w ~/.codex)"
+node --test tests/stress.spec.mjs
+node scripts/stress-desktop.mjs --live-smoke --use-existing-codex-home
+```
+
+长测将 `--live-smoke` 改为 `--live-200`，保留脱敏 JSONL。回退演练运行 `node scripts/rehearse-upgrade.mjs <B4发布目录> <完整候选目录>`，只创建临时配置。测试脚本与回环兼容性检查使用开发机工具链。独立包中自带的 `node.exe verify.mjs <清单摘要>` 不依赖开发机源码。
+
+**回退限制**：旧版会话读取器不能识别新写入的 goal/wait 和 goal/wake。保留配套读取器、原始日志和备份，隔离包含新事件或未对账工具结果的线程。旧客户端仅新开普通线程。若不能确保隔离，停止切换。
