@@ -28,7 +28,7 @@ export interface Config {
   modelCacheMs?: number
   /** Milliseconds allowed for login and model discovery. */
   catalogTimeoutMs?: number
-  /** Milliseconds allowed for one Codex turn. */
+  /** Milliseconds until the next accepted tool result or final answer. */
   turnTimeoutMs?: number
   /** Grace between managed subprocess termination tiers. */
   disposeGraceMs?: number

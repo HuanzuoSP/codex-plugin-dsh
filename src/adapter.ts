@@ -182,6 +182,7 @@ const toolDiagnostics = channel('codex-plugin-dsh.tool-turn')
 type CloseCause = 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost'
 
 interface ActiveCodexTurn {
+  readonly deadline: NodeJS.Timeout
   readonly toolCount: number
   readonly status: TurnStatus
   readonly seenCalls: Set<string>
@@ -582,6 +583,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       options.signal?.throwIfAborted()
       if (!continuation.response.success) active.failures++
       pending.response.resolve(continuation.response)
+      active.deadline.refresh()
       active.status.reply(continuation.response.success)
       delete active.awaiting
       active.nextBlockIndex = 0
@@ -718,8 +720,26 @@ export class CodexAppServerAdapter extends LlmAdapter {
           continue
         }
         if (method === 'error' && params.willRetry !== true) {
+          const failure = providerFailure(params.error)
+          if (failure.code === 'CONTEXT_WINDOW_EXCEEDED') {
+            // The error can precede persistence of the failed turn. Closing the
+            // subprocess here would turn a known compression failure into an
+            // ambiguous interruption on resume. Keep the original error.
+            const drain = AbortSignal.any([active.signal, AbortSignal.timeout(1000)])
+            try {
+              for (;;) {
+                const next = await active.events.next(drain)
+                if (next.kind !== 'notification') break
+                const end = next.notification
+                if (end.method === 'turn/completed' && end.params.threadId === active.threadId &&
+                  recordValue(end.params.turn).id === active.turnId) break
+              }
+            } catch {
+              // Older servers may close without a completion notification.
+            }
+          }
           if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-          throw providerFailure(params.error)
+          throw failure
         }
         if (method !== 'turn/completed') continue
         const completedTurn = object(params.turn, 'turn/completed turn')
@@ -750,12 +770,18 @@ export class CodexAppServerAdapter extends LlmAdapter {
     sessionMessages: GenerateOptions['messages'],
     status: TurnStatus,
   ): Promise<ActiveCodexTurn> {
+    const timeout = new AbortController()
     const signal = AbortSignal.any([
-      combinedSignal(options.signal, this.config.turnTimeoutMs),
+      ...(options.signal ? [options.signal] : []),
+      timeout.signal,
       controller.signal,
       this.lifetime.signal,
     ])
     signal.throwIfAborted()
+    const deadline = setTimeout(() => {
+      timeout.abort(new LlmError('codex-plugin-dsh: timed out waiting for the next tool result or final answer', 'TIMEOUT'))
+    }, this.config.turnTimeoutMs).unref()
+    signal.addEventListener('abort', () => clearTimeout(deadline), { once: true })
     const imageUrls = new Map<string, Promise<string>>()
     const resolveImageUrl = (attachment: ImageAttachmentRef): Promise<string> => {
       const key = String(attachment.attachmentId)
@@ -872,6 +898,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       status.bind(threadId, turnId, history.toolOutput !== undefined)
       let active!: ActiveCodexTurn
       active = {
+        deadline,
         toolCount: availableTools.size,
         status,
         seenCalls: new Set(sessionMessages.flatMap(message => message.role === 'assistant'

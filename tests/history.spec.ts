@@ -134,6 +134,18 @@ describe('prepareCodexHistory', () => {
       expect(history.injectItems).toEqual([])
       expect(history.turnInput).toHaveLength(tail.length)
       expect(() => assertRecordedToolResult(history, thread)).not.toThrow()
+      const failed = { ...turn, status: 'failed', error: { codexErrorInfo: 'contextWindowExceeded',
+        message: 'Error running remote compact task: context exceeded' } }
+      const empty = { id: 'retry', status: 'interrupted', error: null, items: [] }
+      expect(() => assertRecordedToolResult(history, { ...thread, turns: [failed, empty] })).not.toThrow()
+      const retry = { ...failed, id: 'retry-failed', items: [] }
+      expect(() => assertRecordedToolResult(history, { ...thread, turns: [failed, retry, empty] })).not.toThrow()
+      for (const turns of [[turn, empty], [failed, empty, empty], [failed, { ...empty, id: turn.id }],
+        [failed, { ...empty, status: 'completed' }], [failed, { ...empty, items: [{ type: 'userMessage' }] }],
+        [failed, { ...empty, error: {} }], [failed, { ...empty, items: [item] }], [failed, { ...retry, error: {} }],
+        [{ ...failed, error: { ...failed.error, message: 'other' } }, empty]]) {
+        expect(() => assertRecordedToolResult(history, { ...thread, turns })).toThrow(/pending verification/)
+      }
       for (const bad of [{ id: 'other' }, { namespace: 'other' }, { tool: 'other' }, { arguments: {} },
         { status: 'inProgress' }, { success: false }, { contentItems: [] }]) {
         expect(() => assertRecordedToolResult(history, { ...thread, turns: [{ ...turn, items: [{ ...item, ...bad }] }] }))

@@ -12,12 +12,14 @@ import { expect, it } from 'vitest'
 import { CODEX_APP_SERVER_PROVIDER, CodexAppServerAdapter } from '../src/adapter.ts'
 
 // Only synthetic traffic is accepted. Store catalog names and receipt counts, never request bodies.
-const boundaries = ['before', 'written', 'receipt', 'recorded']
+const boundaries = ['before', 'written', 'receipt', 'recorded', 'compact']
 const cases = [...boundaries, ...boundaries, ...boundaries, 'readonly', 'revoked', 'session']
 const enabled = process.env.RUN_CODEX_WIRE === '1' && process.env.WIRE_EXPECT_LEGACY !== '1'
 it.skipIf(!enabled).each(cases)('isolated recovery %s #%#', async scenario => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-wire-'))
   const receipts: number[] = []
+  const compact = scenario === 'compact'
+  const compactions: number[] = []
   let nestedMode = false
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || !req.url?.endsWith('/responses')) {
@@ -42,8 +44,16 @@ it.skipIf(!enabled).each(cases)('isolated recovery %s #%#', async scenario => {
     }
     const nested = names(request.tools).includes('functions.exec')
     nestedMode = nested
-    receipts.push(request.input.filter((i: { type: string; output?: unknown }) =>
-      i.type.endsWith('call_output') && JSON.stringify(i.output)?.includes('saved')).length)
+    const count = request.input.filter((i: { type: string; output?: unknown }) =>
+      i.type.endsWith('call_output') && JSON.stringify(i.output)?.includes('saved')).length
+    if (compact && request.input.some((item: { type: string }) => item.type === 'compaction_trigger')) {
+      compactions.push(count)
+      const event = { type: 'response.failed', response: { id: 'failed', status: 'failed',
+        error: { code: 'context_length_exceeded', message: 'Your input exceeds the context window of this model.' } } }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end('data: ' + JSON.stringify(event) + '\n\n')
+      return
+    }
+    receipts.push(count)
     // Fail after the tool output reaches the CLI, before a final answer can be saved.
     if (scenario === 'recorded' && receipts.length === 2) {
       res.writeHead(400).end('intentional post-receipt failure')
@@ -58,7 +68,8 @@ it.skipIf(!enabled).each(cases)('isolated recovery %s #%#', async scenario => {
     for (const event of [
       { type: 'response.created', response: { id } },
       { type: 'response.output_item.done', output_index: 0, item },
-      { type: 'response.completed', response: { id, status: 'completed', output: [item] } },
+      { type: 'response.completed', response: { id, status: 'completed', output: [item],
+        usage: compact ? { input_tokens: 89999, output_tokens: 1, total_tokens: 90000 } : undefined } },
     ]) res.write('data: ' + JSON.stringify(event) + '\n\n')
     res.end()
   })
@@ -75,9 +86,10 @@ it.skipIf(!enabled).each(cases)('isolated recovery %s #%#', async scenario => {
     if (!address || typeof address === 'string') throw new Error('missing listener')
     const catalog = process.env.WIRE_MODEL_CATALOG
     await writeFile(join(root, 'config.toml'), `${catalog ? 'model_catalog_json = ' + JSON.stringify(catalog) : ''}
+${compact ? 'model_auto_compact_token_limit = 80000' : ''}
 model_provider = "probe"
 [model_providers.probe]
-name = "probe"
+name = "${compact ? 'OpenAI' : 'probe'}"
 base_url = "http://127.0.0.1:${address.port}/v1"
 wire_api = "responses"
 request_max_retries = 0
@@ -124,6 +136,12 @@ stream_max_retries = 0
           callId: call.id, content: [{ type: 'text', text: denied ? 'read-only' : 'saved' }], isError: denied,
         }))
       }
+      if (compact) {
+        await expect(run(initial)).rejects.toMatchObject({
+          code: 'CONTEXT_WINDOW_EXCEEDED', message: expect.stringContaining('remote compact'),
+        })
+        expect(compactions).toEqual([1])
+      }
       if (scenario === 'recorded') await expect(run(initial)).rejects.toThrow(/intentional post-receipt failure/)
     } finally {
       await initial.dispose()
@@ -131,11 +149,24 @@ stream_max_retries = 0
     if (scenario === 'written' || scenario === 'receipt') {
       messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] }))
     }
+    if (compact) {
+      // An unchanged threshold should retry compression without executing the tool again.
+      const retry = adapter()
+      try {
+        await expect(run(retry, true)).rejects.toMatchObject({ code: 'CONTEXT_WINDOW_EXCEEDED' })
+        expect(compactions).toEqual([1, 1])
+        expect(receipts).toEqual([0])
+      } finally {
+        await retry.dispose()
+      }
+      const config = join(root, 'config.toml')
+      await writeFile(config, (await readFile(config, 'utf8')).replace('80000', '180000'))
+    }
     const restarted = adapter()
     try {
-      if (scenario === 'recorded') {
+      if (scenario === 'recorded' || compact) {
         expect((await run(restarted, true)).finish.kind).toBe('stop')
-        expect(receipts).toEqual([0, 1, 1])
+        expect(receipts).toEqual(compact ? [0, 1] : [0, 1, 1])
       } else {
         const reason = scenario === 'session' ? /session/ : scenario === 'revoked' ? /catalog/ : /pending verification/
         await expect(run(restarted, true)).rejects.toThrow(reason)

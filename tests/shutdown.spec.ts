@@ -110,6 +110,26 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   }
 }
 
+it('renews the deadline on a matched reply and reports TIMEOUT when progress stops', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const f = fixture()
+  try {
+    await f.start()
+    await vi.advanceTimersByTimeAsync(25000)
+    const next = f.start(true)
+    const timedOut = expect(next).rejects.toMatchObject({ code: 'TIMEOUT' })
+    await tick()
+    await vi.advanceTimersByTimeAsync(6000)
+    expect(f.terminate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(24000)
+    await timedOut
+    expect(f.terminate).toHaveBeenCalledTimes(1)
+  } finally {
+    vi.useRealTimers()
+    await f.cleanup()
+  }
+})
+
 it.each(['missing', 'downgrade', 'version', 'mismatch'])('rejects %s tool policy before starting a turn', async reply => {
   const f = fixture('bash', 't', true, reply)
   try {
