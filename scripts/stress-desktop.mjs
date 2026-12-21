@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFileSync, createReadStream, globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createReadStream, existsSync, globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -18,6 +18,15 @@ async function run() {
   const smoke = process.argv[2] === '--live-smoke'
   assert.ok(process.argv.length === 4 && (smoke || process.argv[2] === '--live-200') &&
     process.argv[3] === '--use-existing-codex-home' && process.env.CODEX_HOME)
+  // A cancelled shell pipeline can leave its Windows child alive.
+  const stop = process.env.STRESS_STOP_FILE
+  function checkpoint() {
+    if (stop && existsSync(stop)) {
+      phase = 'stopped'
+      throw new Error('stop requested')
+    }
+  }
+  checkpoint()
   const codex = realpathSync(process.env.CODEX_HOME)
   const half = smoke ? 1 : 100
   phase = 'stage'
@@ -79,6 +88,7 @@ async function run() {
   }
   const session = 'session-' + randomUUID()
   for (const boot of [1, 2]) {
+    checkpoint()
     phase = 'launch'
     const nonce = randomUUID()
     const app = await _electron.launch({ executablePath, cwd: base, args: ['--user-data-dir=' + browser],
@@ -99,6 +109,7 @@ async function run() {
         await delay(1000)
       }
       while (rounds.length < boot * half) {
+        checkpoint()
         phase = 'turn'
         const round = rounds.length + 1
         const start = Date.now()
@@ -123,6 +134,7 @@ async function run() {
         if (smoke ? round === 1 : round === 60 || round === 140) {
           phase = 'rollout'
           const before = audit()
+          checkpoint()
           phase = 'compact'
           await compact(cli, workspace, env, rounds[0])
           const after = audit()

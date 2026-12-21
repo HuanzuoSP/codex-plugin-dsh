@@ -19,31 +19,30 @@ Codex App Server (local) failed to load: subprocess-local: command "codex" was n
   `scrubbedParentEnv()` 只清理 `KEY|PASSWORD|SECRET|TOKEN` 与 `DSH_*` 变量，
   **PATH 会保留**，所以这不是凭据清理导致的。
 
-而 Codex **桌面版（MSIX）** 的 CLI 位于带哈希的版本目录里，不加入 PATH：
+部分 Codex 桌面版将 CLI 放在带版本号或哈希的目录中。可用 PowerShell 列出候选路径，再确认要使用的版本。
 
-- `C:\Users\localhost\AppData\Local\OpenAI\Codex\bin\<hash>\codex.exe`
-- 该路径记录在 `~/.codex/config.toml` 的 `CODEX_CLI_PATH`
-- `WindowsApps` 里只有 `codex-core-command-runner.exe`、`codex-chrome-native-host.exe` 之类别名，
-  没有 `codex.exe`
+```powershell
+Get-Command codex -All -ErrorAction SilentlyContinue
+Get-ChildItem "$env:LOCALAPPDATA\OpenAI\Codex\bin" -Filter codex.exe -Recurse -File -ErrorAction SilentlyContinue |
+  Select-Object FullName, LastWriteTime
+```
 
-## 方案 A（当前采用，立刻可用）
+## 方案 A：指定已验证的绝对路径
 
-在 profile patch 中给插件写死绝对路径。profile patch 位于
-`%USERPROFILE%\.dsh\profiles\desktop\cordis.patch.yml`：
+在当前 DSH 配置的插件设置中修改 `executable`。以下示例中的路径需要替换为实际路径。
 
 ```yaml
 - id: codex-app-server-provider
   name: codex-plugin-dsh
   config:
-    executable: 'C:\Users\localhost\AppData\Local\OpenAI\Codex\bin\79f2a96ec42073e9\codex.exe'
+    executable: 'C:\Tools\Codex\codex.exe'
 ```
 
 要点：
 
 - 单引号包裹，避免 YAML 把 `\` 当转义。
 - 改完重启 DSH（或点错误条上的 Retry）重新拉起 App Server。
-- **哈希目录会随 Codex 桌面版更新而变化**，更新后重新读取
-  `~/.codex/config.toml` 的 `CODEX_CLI_PATH` 再更新此处。
+- **哈希目录会随 Codex 桌面版更新而变化**，更新后重新确认实际路径。
 
 ## 方案 B（长期稳定，推荐）
 
@@ -51,7 +50,7 @@ Codex App Server (local) failed to load: subprocess-local: command "codex" was n
 
 ```powershell
 npm i -g @openai/codex
-where codex          # 期望 %APPDATA%\npm\codex.cmd
+where.exe codex          # 期望 %APPDATA%\npm\codex.cmd
 ```
 
 - 插件已处理 `.cmd` / `.bat`：Windows 上会用
@@ -60,24 +59,10 @@ where codex          # 期望 %APPDATA%\npm\codex.cmd
 - PATH 变更后必须**重启 DSH 桌面进程**；在终端里能跑不代表已启动的桌面进程能拿到新 PATH。
 - Codex 需要已登录（复用 `~/.codex` 的凭据），否则插件会以 `AUTH` 错误提示 `codex login`。
 
-### 方案 B 的替代：自定位包装脚本
-
-不想装 npm 全局包时，可建一个稳定目录（如 `%LOCALAPPDATA%\dsh-bin`）并加入用户 PATH，
-放入 `codex.cmd`，按修改时间取最新的桌面版二进制，桌面版升级后不会失效：
-
-```bat
-@echo off
-setlocal
-for /f "delims=" %%F in ('dir /b /s /o-d "%LOCALAPPDATA%\OpenAI\Codex\bin\codex.exe" 2^>nul') do (
-  "%%F" %*
-  exit /b %ERRORLEVEL%
-)
-```
-
 ## 排查清单
 
-1. `where codex` —— 在**启动 DSH 的那个环境**里执行，而不是另开的终端。
-2. 若已有 `~/.codex/config.toml`，比对 `CODEX_CLI_PATH` 与 `executable` 是否指向同一个 `codex.exe`。
+1. `where.exe codex` —— 在**启动 DSH 的那个环境**里执行，而不是另开的终端。
+2. 指定绝对路径时，用 PowerShell 执行 `& 'C:\Tools\Codex\codex.exe' --version`，将示例路径换成配置中的路径。
 3. 报 `is not an executable file` → 路径写错或文件被 Codex 升级删除，回到第 2 步。
 4. 报 `AUTH` → 先在本机跑 `codex login`。
 5. 报 App Server 退出码 → 用同一路径手工执行 `<codex.exe> app-server` 看 stderr。
@@ -98,8 +83,6 @@ pnpm run build
 
 `node test-rpc-crash.mjs` 直接测试本地 SDK，绕过插件的写入保护。旧版 SDK 可能使该独立 Node 进程以退出码 1 结束。可传入另一份协议包的 `lib/index.js` 路径做对照。判断插件是否正确处理关闭时，请以插件回归测试和实际 Host 行为为准。
 
-## 已知遗留项
+## 版本兼容性
 
-`package.json` 的 `engines.dsh` 仍是 `>=0.2.3-alpha.4 <0.3.0`，peerDependencies 也锁在 0.2.x，
-而当前 DSH 运行时为 `0.3.0-rc.1`。本地以 `link:` 方式安装时该检查被跳过，但正式版本收紧后会被拒绝加载，
-发版前需要把 engines 与 peer 区间提升到目标 DSH 版本。
+本仓库的 `engines.dsh` 和 DSH peer 依赖声明为 `>=0.2.3-alpha.4 <0.3.0`。该范围未声明支持 `0.3.0-rc.x`。若插件在启动 CLI 前就被拒绝加载，先核对 Host 版本和插件管理器提示。修改 PATH 无法解决版本不匹配。

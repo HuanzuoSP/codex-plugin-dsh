@@ -1,7 +1,8 @@
 // Only operate on an explicitly supplied desktop profile. Never restart the host here.
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -33,7 +34,7 @@ function validate(profile) {
   assert.ok(!existsSync(join(profile, 'lock')), 'desktop profile is locked')
 }
 
-export function prepare(profile, cli, plugin, bash) {
+export function prepare(profile, cli, plugin, bash, archive) {
   profile = realpathSync(profile)
   validate(profile)
   const originals = files.map(name => digest(readFileSync(join(profile, name))))
@@ -50,11 +51,25 @@ export function prepare(profile, cli, plugin, bash) {
     else writeFileSync(row.next, plan.files[files[i - names.length]], { flag: 'wx', mode: 0o600 })
   }
   const next = rows.map(row => row.identify(row.next))
-  writeFileSync(join(directory, 'state.json'), JSON.stringify({ profile, old, next }), { flag: 'wx' })
+  const state = { profile, old, next }
+  if (archive) {
+    const live = realpathSync(archive.live)
+    assert.equal(basename(live), 'app.asar')
+    assert.equal(dirname(live), realpathSync(dirname(archive.live)))
+    assert.equal(lstatSync(live).dev, lstatSync(directory).dev, 'archive must be on the profile volume')
+    const staged = join(directory, 'next', 'app.asar')
+    copyFileSync(archive.source, staged, constants.COPYFILE_EXCL)
+    assert.equal(digest(readFileSync(live)), archive.before, 'unexpected desktop archive')
+    assert.equal(digest(readFileSync(staged)), archive.after, 'unexpected candidate archive')
+    state.archive = live
+    old.push(archive.before)
+    next.push(archive.after)
+  }
+  writeFileSync(join(directory, 'state.json'), JSON.stringify(state), { flag: 'wx' })
   return directory
 }
 
-export function switchProfile(directory, rollback = false) {
+export function switchProfile(directory, rollback = false, archivePath) {
   directory = realpathSync(directory)
   assert.match(basename(directory), /^\.b4-switch-[a-zA-Z0-9]{6}$/)
   const profile = realpathSync(join(dirname(directory), 'profiles', 'desktop'))
@@ -63,7 +78,7 @@ export function switchProfile(directory, rollback = false) {
   const owner = String(process.pid) + '\n'
   writeFileSync(lock, owner, { flag: 'wx', mode: 0o600, flush: true })
   try {
-    exchange(profile, directory, rollback)
+    exchange(profile, directory, rollback, archivePath)
   } finally {
     assert.equal(realpathSync(lock), lock)
     assert.equal(readFileSync(lock, 'utf8'), owner)
@@ -71,10 +86,46 @@ export function switchProfile(directory, rollback = false) {
   }
 }
 
-function exchange(profile, directory, rollback) {
+// The profile lock covers package operations, but a running Electron process
+// can own the profile without holding that lock. Never terminate it here.
+export function switchDesktop(directory, rollback, archivePath, stateDigest) {
+  const archive = realpathSync(archivePath)
+  assert.equal(process.platform, 'win32')
+  assert.equal(basename(archive), 'app.asar')
+  assert.equal(basename(dirname(archive)), 'resources')
+  const exe = realpathSync(join(dirname(dirname(archive)), 'DeepSeek Harness.exe'))
+  assert.equal(digest(readFileSync(join(directory, 'state.json'))), stateDigest, 'unexpected switch state')
+  const powershell = join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe')
+  const check = [
+    "$ErrorActionPreference = 'Stop'",
+    `$rows = Get-CimInstance Win32_Process -Filter "Name = 'DeepSeek Harness.exe'"`,
+    'foreach ($row in $rows) { if (!$row.ExecutablePath -or $row.ExecutablePath -eq $env:DSH_TARGET_EXE) { return "busy" } }',
+    'return "idle"',
+  ].join('\n')
+  const status = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', check],
+    { env: { ...process.env, DSH_TARGET_EXE: exe }, encoding: 'utf8', windowsHide: true, timeout: 15000 })
+  assert.equal(status.trim(), 'idle', 'Exit the target DSH desktop before switching')
+  switchProfile(directory, rollback, archive)
+}
+
+function exchange(profile, directory, rollback, archivePath) {
   const state = JSON.parse(readFileSync(join(directory, 'state.json'), 'utf8'))
   assert.equal(state.profile, profile)
   const rows = entries(profile, directory)
+  assert.equal(state.archive, archivePath && realpathSync(archivePath), 'desktop archive path mismatch')
+  if (state.archive) {
+    assert.equal(basename(state.archive), 'app.asar')
+    rows.push({
+      key: String(rows.length), live: state.archive,
+      old: join(directory, 'old', 'app.asar'), next: join(directory, 'next', 'app.asar'),
+      identify(path) {
+        assert.ok(lstatSync(path).isFile(), 'expected regular archive')
+        return digest(readFileSync(path))
+      },
+    })
+  }
+  assert.equal(state.old.length, rows.length)
+  assert.equal(state.next.length, rows.length)
   const from = rollback ? 'next' : 'old'
   const to = rollback ? 'old' : 'next'
   for (const row of rows) {
@@ -106,6 +157,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     console.log(prepare(path, process.env.RECOVERY_CODEX_EXE, process.env.DSH_PLUGIN_CANDIDATE,
       process.env.DSH_RELEASE_ROOT ? join(process.env.DSH_RELEASE_ROOT, 'dsh-bash-ucrt64')
         : resolve(import.meta.dirname, '../../bash-ucrt64')))
+  } else if (action === 'activate-desktop' || action === 'rollback-desktop') {
+    assert.equal(process.argv.length, 6)
+    switchDesktop(path, action === 'rollback-desktop', process.argv[4], process.argv[5])
+    console.log(action + ' verified')
   } else {
     assert.ok(action === 'activate' || action === 'rollback')
     switchProfile(path, action === 'rollback')

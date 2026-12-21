@@ -4,6 +4,46 @@ import { createHash } from 'node:crypto'
 export const digest = value => createHash('sha256').update(value).digest('hex')
 export const policy = catalogSignature => ({ mode: 'dynamicOnly', version: 1, catalogSignature })
 
+// Validate saved JSONL independently of the live test process. A partial run
+// or a smoke test must never qualify a release for desktop activation.
+export function verifyLongRun(rows, identity) {
+  assert.equal(rows.length, 207, 'expected a complete 200-round report with five checkpoints')
+  assert.match(identity, /^[a-f0-9]{64}$/)
+  assert.deepEqual(rows[0], { identity, model: 'gpt-6.3-astra', plannedRounds: 200 })
+  let index = 1
+  const rounds = []
+  let tokens = 0
+  let compactions = 0
+  for (let n = 1; n <= 200; n++) {
+    const row = rows[index++]
+    const boot = n <= 100 ? 1 : 2
+    assert.equal(row.round, n)
+    assert.equal(row.boot, boot)
+    assert.equal(row.tools, 1)
+    for (const key of ['threadHash', 'catalog']) {
+      assert.match(row[key], /^[a-f0-9]{64}$/)
+      assert.equal(row[key], rows[1][key])
+    }
+    rounds.push(row)
+    if (![1, 60, 100, 140, 200].includes(n)) continue
+    const checkpoint = rows[index++]
+    assert.equal(checkpoint.pairs, n)
+    assert.ok(Number.isSafeInteger(checkpoint.reportedTotalTokens) && checkpoint.reportedTotalTokens >= tokens)
+    tokens = checkpoint.reportedTotalTokens
+    assert.ok(Number.isSafeInteger(checkpoint.compactions) && checkpoint.compactions >= compactions)
+    if (n === 60 || n === 140) {
+      assert.equal(checkpoint.round, n)
+      assert.equal(checkpoint.manualCompaction, true)
+      assert.ok(checkpoint.compactions > compactions)
+    }
+    if (n === 100 || n === 200) assert.equal(checkpoint.boot, boot)
+    compactions = checkpoint.compactions
+  }
+  assert.equal(rows.length, index + 1)
+  assert.deepEqual(rows[index], { passed: true, smoke: false, identity, rounds: 200, metrics: summary(rounds) })
+  return { pairs: rounds.length, compactions, tokens }
+}
+
 export function accept(rounds, row) {
   const first = rounds[0] ?? row
   assert.match(row.threadId, /^[a-f0-9-]{36}$/)

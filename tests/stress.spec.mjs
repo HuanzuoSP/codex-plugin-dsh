@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { accept, policy, summary, verify } from '../scripts/stress-evidence.mjs'
+import { accept, policy, summary, verify, verifyLongRun } from '../scripts/stress-evidence.mjs'
 
 const catalog = 'a'.repeat(64)
 const threadId = '12345678-abcd-abcd-abcd-123456789abc'
@@ -75,4 +75,42 @@ test('pairs distinct outer receipts across compaction, rejects native calls and 
     change(rows)
     assert.throws(() => verify(rows, rounds))
   }
+})
+
+test('only a complete long run with both compactions and matching identity qualifies', () => {
+  const identity = 'b'.repeat(64)
+  const rows = [{ identity, model: 'gpt-6.3-astra', plannedRounds: 200 }]
+  const rounds = []
+  for (let n = 1; n <= 200; n++) {
+    const boot = n <= 100 ? 1 : 2
+    rows.push({ boot, ...accept(rounds, row(n)) })
+    if ([1, 60, 100, 140, 200].includes(n)) rows.push({
+      boot, round: n, pairs: n, compactions: Number(n >= 60) + Number(n >= 140),
+      manualCompaction: n === 60 || n === 140, reportedTotalTokens: n * 100,
+    })
+  }
+  rows.push({ passed: true, smoke: false, identity, rounds: 200, metrics: summary(rounds) })
+  assert.deepEqual(verifyLongRun(rows, identity), { pairs: 200, compactions: 2, tokens: 20000 })
+  assert.throws(() => verifyLongRun(rows.slice(0, -1), identity))
+  assert.throws(() => verifyLongRun(rows, 'c'.repeat(64)))
+  for (const change of [
+    list => { list.at(-1).passed = false },
+    list => { list.at(-2).pairs = 199 },
+    list => { list.find(x => x.pairs === 140).compactions = 1 },
+    list => { list.at(-3).boot = 1 },
+    list => { list.at(-3).threadHash = identity },
+  ]) {
+    const altered = structuredClone(rows)
+    change(altered)
+    assert.throws(() => verifyLongRun(altered, identity))
+  }
+})
+
+test('stop file prevents staging or spending a live turn', () => {
+  const script = fileURLToPath(new URL('../scripts/stress-desktop.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [script, '--live-200', '--use-existing-codex-home'], {
+    encoding: 'utf8', env: { ...process.env, CODEX_HOME: 'unused', STRESS_STOP_FILE: script },
+  })
+  assert.equal(result.status, 1)
+  assert.deepEqual(JSON.parse(result.stdout), { passed: false, phase: 'stopped', completed: 0 })
 })

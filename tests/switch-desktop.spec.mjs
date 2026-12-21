@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { test } from 'vitest'
 import { prepare, switchProfile } from '../scripts/switch-desktop.mjs'
 
-function fixture(t) {
+function fixture(t, withArchive = false) {
   const home = mkdtempSync(join(realpathSync(tmpdir()), 'b4-profile-'))
   t.onTestFinished(() => {
     assert.equal(dirname(realpathSync(home)), realpathSync(tmpdir()))
@@ -40,7 +41,13 @@ function fixture(t) {
   for (const [name, data] of Object.entries(files)) writeFileSync(join(profile, name), data)
   const receipt = join(home, 'receipt')
   writeFileSync(receipt, 'once')
-  const stage = prepare(profile, join(home, 'after', 'codex.exe'), ...names.map(n => join(home, 'after', n)))
+  const archive = join(home, 'before', 'app.asar')
+  const source = join(home, 'after', 'app.asar')
+  const hash = text => createHash('sha256').update(text).digest('hex')
+  writeFileSync(archive, 'original')
+  writeFileSync(source, 'candidate')
+  const stage = prepare(profile, join(home, 'after', 'codex.exe'), ...names.map(n => join(home, 'after', n)),
+    withArchive ? { live: archive, source, before: hash('original'), after: hash('candidate') } : undefined)
   function check(version) {
     for (const name of names) assert.equal(realpathSync(join(modules, name)), join(home, version, name))
     assert.equal(readFileSync(receipt, 'utf8'), 'once')
@@ -53,8 +60,28 @@ function fixture(t) {
       }
     }
   }
-  return { stage, profile, check }
+  return { stage, profile, check, archive }
 }
+
+test('desktop archive and profile switch and roll back together', t => {
+  const { stage, check, archive } = fixture(t, true)
+  assert.throws(() => switchProfile(stage), /archive path mismatch/)
+  check('before')
+  switchProfile(stage, false, archive)
+  check('after')
+  assert.equal(readFileSync(archive, 'utf8'), 'candidate')
+  switchProfile(stage, true, archive)
+  check('before')
+  assert.equal(readFileSync(archive, 'utf8'), 'original')
+})
+
+test('archive drift blocks activation before profile changes', t => {
+  const { stage, check, archive } = fixture(t, true)
+  writeFileSync(join(stage, 'next', 'app.asar'), 'drift')
+  assert.throws(() => switchProfile(stage, false, archive), /staged profile changed/)
+  check('before')
+  assert.equal(readFileSync(archive, 'utf8'), 'original')
+})
 
 test('switch and rollback restore both junctions and exact file bytes', t => {
   const { stage, check } = fixture(t)

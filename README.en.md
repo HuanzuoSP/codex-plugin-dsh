@@ -63,7 +63,7 @@ Restart DSH Web using its original launch method; do not start a second instance
 
 A blank workspace initially uses the current default model. You can switch to Codex before sending the first message.
 
-Enter `/codex-usage` to view the Codex account's five-hour and weekly limits, reset times, and credits. The command reads the account through Codex App Server's `account/rateLimits/read` method; it does not start model inference or read or store authentication credentials. The result appears as a command response in the session.
+Enter `/codex-usage` to view the Codex account's limits, reset times, and credits. Window labels use the reported durations and fall back to Primary or Secondary. Included usage availability appears only when the server explicitly reports it. The command reads the account through Codex App Server's `account/rateLimits/read` method; it does not start model inference or read or store authentication credentials. The result appears as a command response in the session.
 
 ## Update an installed plugin through DSH
 
@@ -147,6 +147,7 @@ Installation activates the provider with safe defaults. A profile can override t
     env: {}
     modelCacheMs: 30000
     catalogTimeoutMs: 10000
+    # Starts at turn setup and resets after each matched tool result. A stalled step still times out.
     turnTimeoutMs: 600000
     disposeGraceMs: 3000
     stderrMaxBytes: 16384
@@ -155,30 +156,64 @@ Installation activates the provider with safe defaults. A profile can override t
 
 `executable` is resolved by DSH in the subprocess provider's execution environment, so a remote or sandbox subprocess provider must make Codex available in that same environment. `env` is an explicit child-process overlay; do not put credentials in a committed profile.
 
+## Model discovery and usage
+
+DSH displays the preset ID. Preparation binds the Codex model slug and capabilities to the same catalog snapshot. Refreshing the catalog cannot redirect a prepared request. Concurrent callers share discovery and can cancel independently.
+
+- **Image input** follows the advertised modalities. Older entries that omit `inputModalities` default to text and images. Explicit text-only entries remain text-only.
+- **Context capacity** comes from a positive integer `contextWindow` in `model/list`. Missing or null values leave capacity unknown.
+- **Token counts** separate uncached input, cache reads and cache writes. Output already includes reasoning. The adapter reports the latest model call. Codex may defer usage until tools finish, so intermediate calls can be missing from multi-step totals. Use `/codex-usage` for account limits.
+
 ## Runtime behavior
 
 - The DSH Agent Loop does not call a fixed HTTP API. It sends the current Session's selected provider and model through the DSH LLM service; selecting Codex routes the request to this plugin and then over stdio to the local Codex App Server. A DSH default model only affects new Sessions without an explicit selection and is not a second upstream for the Codex route.
 - DSH assembles its system prompt and tools normally. The plugin consumes only that request's `options.tools`; it never enumerates the global registry again, so preset, scope, allow/deny, and code-mode decisions are neither bypassed nor duplicated.
+- The adapter aliases reserved names (`mcp`, `mcp__*`), names longer than 128 characters and names outside `[A-Za-z0-9_-]`. DSH executes and logs the original name. Non-object arguments fail with `INVALID_TOOL_ARGUMENTS` before dispatch.
 - When App Server requests a dynamic tool in the `dsh` namespace, the plugin first emits an ordinary DSH `tool-call`. The DSH Agent Loop owns permission checks, scheduling, execution, and `tool/call` / `tool/result` logs. The next Provider step returns the result to the same still-running App Server turn; the plugin does not execute the tool a second time.
 - DSH image tool results return to Codex as dynamic-tool image output. Tool `additionalContexts` enter the active turn through `turn/steer` instead of being folded into the tool result.
-- An App Server thread retains its dynamic-tool catalog. Later turns with the same catalog fork from the checkpoint without retransmitting it. A changed catalog starts a new thread and rebuilds all importable history from durable DSH messages.
+- The App Server's persisted thread history retains its dynamic-tool catalog. When resuming a compatible checkpoint, a new App Server process calls `thread/resume` before `turn/start`, restoring the same thread and catalog without retransmitting tool definitions. For ordinary requests, a changed or missing catalog signature, a different DSH session, or intervening history requiring import triggers a fresh `thread/start` with current tools and a history import. Rebuilding loses Codex-private context and internal compaction state. Pending tool results require the same session, system configuration, model and matching catalog when recorded. A legacy recovery without a catalog signature forces a rebuild on the next ordinary request.
 - The DSH workspace is the App Server thread working directory. App Server uses a read-only sandbox and `on-request` approval. Codex-native shell, file mutation, Web, MCP, Apps, Plugins, view-image, and multi-agent capabilities remain disabled or denied; if App Server emits an MCP tool approval request, the plugin forwards it to the active DSH Agent approval service. A DSH `never` policy rejects it without showing a prompt.
 - Native Codex image generation is the intentional exception. App Server performs it directly instead of routing it through the DSH tool loop.
 - DSH image attachments are verified by the attachment service and sent to App Server as inline data URLs, without relying on a shared local filesystem path.
 - Completed App Server image generations are saved as DSH image attachments and displayed as assistant images in the existing conversation. Image-generation availability depends on the selected Codex account, model, and App Server capabilities; no separate OpenAI API key is required in DSH.
-- Successful turns persist the App Server thread, turn, and tool-catalog signature in the DSH model replay state. Later turns fork from that exact checkpoint.
+- Successful turns persist the App Server thread, turn, and tool-catalog signature in the DSH model replay state. Later turns reuse that thread when its system configuration and tool catalog still match.
+- If the App Server process exits after a DSH tool completes but before Codex finishes the turn, the plugin finds the result by tool-call ID in `Session.deriveMessages()`, calls `thread/resume` to load the persisted thread, then continues that thread with `turn/start.toolOutput`. It does not rerun the DSH tool or ask the user to repeat the original request. Every tool step carries a thread checkpoint, including the first step before any final answer. Recovery requires a loadable thread and a result at the end of the same DSH Session immediately after a single Codex tool call. Both result and source call IDs must match.
 - Completed text, user-image, and tool history from another DSH provider is imported through App Server's `thread/inject_items` method when a session switches to Codex.
 - The App Server process is owned by DSH's subprocess service. One process may span several tool steps in the same DSH turn, and the process tree is terminated when the turn, Session, or plugin lifecycle ends.
+
+## Session history and context compaction
+
+The DSH Session transcript and the Codex App Server thread are separate state. The plugin stores Codex thread/turn checkpoints in DSH model replay state so later turns can resume the same Codex thread. The DSH transcript is not a copy of the full context actually sent to Codex, and it does not expose Codex's internal compacted context.
+
+When using the `codex` Agent preset supplied by the integration bundle, DSH `compaction-basic` and `command-compact` are not loaded. DSH therefore does not run automatic summary compaction for this preset, and `/compact` is unavailable. A command-not-found response for `/compact` is expected. Codex CLI/App Server owns context management and its internal compaction for the Codex thread. The `contextWindow` model metadata reported by App Server is used by DSH capacity checks and model-switch logic; it does not activate DSH compaction extensions.
+
+Check the state in the system that owns it:
+
+- **Codex's effective context or internal compaction**: inspect the corresponding Codex thread/App Server state. DSH compaction events do not prove that a Codex thread was compacted.
+- **Whether DSH ran summary compaction**: inspect that DSH Session's events. `compaction/start` marks an attempt, `compaction/summary` records a generated summary, and `compaction/end` closes the attempt; an `error` on the end event means it failed. These events should normally be absent for the Codex preset.
+- **Which preset the Session uses**: confirm that `codex` was selected when creating the Session. Model selection and Agent preset selection are independent; choosing a Codex model does not switch the preset.
+
+Session event logs may be stored as compressed JSONL. Plain text search will not find event names in those files; use DSH's Session event viewer or decompress the corresponding log before searching for the event types above.
 
 ## Stopping tools and retrying requests
 
 Stopping a turn during tool execution or approval closes the App Server connection, cancels pending approvals and drops late RPC replies. Tool actions that already ran are not rolled back. Check their results before starting another request to avoid repeating work.
 
-The plugin reports recognized content refusals as `CONTENT_REFUSED`, which DSH excludes from retries by default. If you see `the current Codex turn has no user input`, check the first failure in the same turn. After a disconnect, a retry containing only tool results cannot resume the original request.
+The plugin reports recognized content refusals as `CONTENT_REFUSED`, which DSH excludes from retries by default. If you see `the current Codex turn has no user input`, check the first failure in the same turn. When canonical DSH history contains a matching Codex dynamic-tool call and result, the plugin can recover that turn automatically.
+
+### Missing checkpoint after an interrupted reply
+
+> codex-plugin-dsh: a prior Codex response has no compatible App Server checkpoint; start a new session
+
+**To continue**, load the updated plugin and send a new request in the same DSH Session. If the partial reply lacks `source.replayState`, the plugin creates a fresh Codex thread and imports representable history, including visible text and tool results. Importing history does not execute tools. Check completed actions before repeating them.
+
+**If the error persists**, inspect the `assistant/message` event. Stopping streamed text can leave `data.interrupted: true`. Check `data.message.source.replayState`. Recovery still stops for a non-tool reply with explicitly incompatible state or missing state without new user input. In that case, open a new DSH Session in the same workspace and summarize completed and remaining work.
 
 ## Known limitations
 
-- Ordinary App Server form elicitation is still declined. `item/tool/requestUserInput` bridges only recognized Codex MCP tool approval questions; other interactive requests fail clearly. Whether a prompt appears is controlled by the active DSH Agent approval policy and approval UI.
+- If the previous process received a result before exiting, recovery may submit it again. Check DSH tool logs before retrying actions that write files or affect external services.
+
+- The adapter declines ordinary forms and MCP requests marked `codex_requires_user_input`, even when the form has no fields. `item/tool/requestUserInput` bridges only recognized Codex MCP tool approval questions; other interactive requests fail clearly. Whether a prompt appears is controlled by the active DSH Agent approval policy and approval UI.
 - Reasoning blocks from another provider are provider-private state and are skipped when switching providers or rebuilding a Codex thread; they are never imported as user-visible assistant text. Ordinary answers and tool history are preserved. Assistant images still cannot be imported into App Server, so that history remains an explicit failure case.
 - Configuration fields that App Server cannot honor (`temperature`, `maxTokens`, and `stop`) are rejected instead of being ignored.
 
