@@ -19,7 +19,7 @@ Codex App Server (local) failed to load: subprocess-local: command "codex" was n
   `scrubbedParentEnv()` 只清理 `KEY|PASSWORD|SECRET|TOKEN` 与 `DSH_*` 变量，
   **PATH 会保留**，所以这不是凭据清理导致的。
 
-部分 Codex 桌面版将 CLI 放在带版本号或哈希的目录中。可用 PowerShell 列出候选路径，再确认要使用的版本。
+部分 Codex 桌面版将 CLI 放在带版本号或哈希的目录中。例如 `C:\Users\<user>\AppData\Local\OpenAI\Codex\bin\<hash>\codex.exe`。可用 PowerShell 列出候选路径，再确认要使用的版本。
 
 ```powershell
 Get-Command codex -All -ErrorAction SilentlyContinue
