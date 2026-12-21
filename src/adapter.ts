@@ -26,6 +26,7 @@ import {
   type AppServerNotification,
 } from './app-server.ts'
 import { assertRecordedToolResult, prepareCodexHistory, type CodexReplayState } from './history.ts'
+import { TurnStatus } from './diagnostics.ts'
 import { attachmentDataUrl } from './images.ts'
 import {
   codexDynamicToolCall,
@@ -182,7 +183,7 @@ type CloseCause = 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cance
 
 interface ActiveCodexTurn {
   readonly toolCount: number
-  readonly startedAt: number
+  readonly status: TurnStatus
   readonly seenCalls: Set<string>
   readonly resumed: boolean
   calls: number
@@ -397,6 +398,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
     subscribers: number
   } | undefined
   private readonly lifetime = new AbortController()
+  private readonly diagnostics = new WeakMap<object, TurnStatus>()
+
+  /** Only the caller's live Session object can retrieve this snapshot. */
+  diagnosticReport(session: object): string {
+    return JSON.stringify(this.diagnostics.get(session)?.snapshot() ?? { state: 'unknown' }, null, 2)
+  }
+
   private readonly sessionTurns = new Map<string, number>()
   private readonly starting = new Map<string, AbortController>()
   private readonly connections = new Set<CodexAppServerConnection>()
@@ -523,12 +531,21 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (agent === undefined) throw new Error(`codex-plugin-dsh: live DSH agent for session ${JSON.stringify(sessionId)} is unavailable`)
       if (this.starting.has(sessionId)) throw new Error('codex-plugin-dsh: session is already starting')
       const controller = new AbortController()
+      const window = this.cachedModels?.models.find(item => item.slug === options.model)?.contextWindow
+      const status = new TurnStatus(options.tools?.length ?? 0, window)
+      this.diagnostics.set(session, status)
       this.starting.set(sessionId, controller)
       try {
         const canonicalMessages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
         const persistedMessages = canonicalMessages.filter(message => message.role !== 'system' && message.role !== 'developer')
         const sessionMessages = persistedMessages.length > 0 ? persistedMessages : options.messages
-        active = await this.startTurn(options, sessionId, cwd, agent, controller, sessionMessages)
+        active = await this.startTurn(options, sessionId, cwd, agent, controller, sessionMessages, status)
+      } catch (error) {
+        const uncertain = error instanceof Error && error.message.includes('pending verification')
+        status.end(uncertain ? 'verification-required' : this.lifetime.signal.aborted ? 'disposed'
+          : controller.signal.aborted && controller.signal.reason?.name === 'AbortError' || options.signal?.aborted
+            ? 'cancelled' : 'failed')
+        throw error
       } finally {
         this.starting.delete(sessionId)
       }
@@ -565,6 +582,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       options.signal?.throwIfAborted()
       if (!continuation.response.success) active.failures++
       pending.response.resolve(continuation.response)
+      active.status.reply(continuation.response.success)
       delete active.awaiting
       active.nextBlockIndex = 0
       active.finalOutput = false
@@ -593,6 +611,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
           }
           active.seenCalls.add(call.callId)
           active.calls++
+          active.status.call(call.callId)
           active.awaiting = event
           if (active.blocks.size > 0) {
             throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message')
@@ -659,6 +678,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (method === 'item/completed') {
           const item = object(params.item, 'completed item')
+          if (item.type === 'contextCompaction') active.status.compact(item.id)
           if (item.type === 'imageGeneration') {
             throw new Error('codex-plugin-dsh: native image generation violates DSH-only tool policy')
           }
@@ -694,6 +714,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (method === 'thread/tokenUsage/updated') {
           active.usage = usageFrom(params.tokenUsage)
+          active.status.usage(recordValue(params.tokenUsage).modelContextWindow, active.usage.totalTokens)
           continue
         }
         if (method === 'error' && params.willRetry !== true) {
@@ -727,6 +748,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     agent: Agent,
     controller: AbortController,
     sessionMessages: GenerateOptions['messages'],
+    status: TurnStatus,
   ): Promise<ActiveCodexTurn> {
     const signal = AbortSignal.any([
       combinedSignal(options.signal, this.config.turnTimeoutMs),
@@ -847,10 +869,11 @@ export class CodexAppServerAdapter extends LlmAdapter {
       }, signal)
       const turn = object(turnResult.turn, 'turn/start turn')
       turnId = string(turn.id, 'turn id')
+      status.bind(threadId, turnId, history.toolOutput !== undefined)
       let active!: ActiveCodexTurn
       active = {
         toolCount: availableTools.size,
-        startedAt: Date.now(),
+        status,
         seenCalls: new Set(sessionMessages.flatMap(message => message.role === 'assistant'
           ? message.content.flatMap(block => block.type === 'tool-call' ? [String(block.id)] : []) : [])),
         resumed: history.checkpoint !== undefined,
@@ -921,13 +944,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
     const closing = active.connection.close()
     active.controller.abort(closed)
     active.events.fail(closed)
+    active.status.end(cause)
     if (toolDiagnostics.hasSubscribers) {
       const outcome = cause !== 'completed' ? cause
         : active.failures ? 'tool-error' : active.calls ? 'called' : active.toolCount ? 'no-call' : 'empty-catalog'
       toolDiagnostics.publish({
         threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
-        catalog: active.replayState.toolSignature, count: active.toolCount, calls: active.calls,
-        failures: active.failures, pending, outcome, elapsedMs: Date.now() - active.startedAt,
+        catalog: active.replayState.toolSignature, count: active.toolCount,
+        ...active.status.snapshot(), failures: active.failures, pending, outcome,
       })
     }
     await closing

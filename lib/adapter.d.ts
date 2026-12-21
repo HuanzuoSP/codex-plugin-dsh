@@ -37,6 +37,9 @@ export declare class CodexAppServerAdapter extends LlmAdapter {
     private cachedModels;
     private pendingModels;
     private readonly lifetime;
+    private readonly diagnostics;
+    /** Only the caller's live Session object can retrieve this snapshot. */
+    diagnosticReport(session: object): string;
     private readonly sessionTurns;
     private readonly starting;
     private readonly connections;

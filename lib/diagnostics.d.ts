@@ -1,0 +1,44 @@
+type State = 'starting' | 'model' | 'tool' | 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost' | 'verification-required';
+export declare class TurnStatus {
+    private readonly tools;
+    private readonly catalogWindow?;
+    private readonly start;
+    private elapsed?;
+    private thread?;
+    private turn?;
+    private latestCall?;
+    private state;
+    private readonly compactions;
+    private effective;
+    private used;
+    private calls;
+    private replies;
+    private failures;
+    private verified;
+    private pending;
+    constructor(tools: number, catalogWindow?: number | undefined);
+    bind(thread: string, turn: string, verified: boolean): void;
+    call(id: string): void;
+    reply(success: boolean): void;
+    compact(id: unknown): void;
+    usage(window: unknown, total: unknown): void;
+    end(state: Exclude<State, 'starting' | 'model' | 'tool'>): void;
+    snapshot(): {
+        threadRef: string | undefined;
+        turnRef: string | undefined;
+        callRef: string | undefined;
+        state: State;
+        elapsedMs: number;
+        tools: number;
+        calls: number;
+        repliesToAdapter: number;
+        failedTools: number;
+        pending: boolean;
+        recoveredReceiptVerified: boolean;
+        compactions: number;
+        catalogWindow: number | null;
+        effectiveWindow: number | null;
+        lastCallTokens: number | null;
+    };
+}
+export {};

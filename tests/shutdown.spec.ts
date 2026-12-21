@@ -98,7 +98,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
     await ctx.fiber.dispose()
   }
   return {
-    adapter, approval, send, start, cleanup, stdin, stdout, signal, sessionId, finishReply,
+    adapter, session, approval, send, start, cleanup, stdin, stdout, signal, sessionId, finishReply,
     terminate, done, call, write, modelRequests, subprocess: ctx.subprocess,
     recordResult: (turnId: string, id: string, args: object, text: string) => {
       recordedTurns = [{ id: turnId, status: 'interrupted', items: [{
@@ -830,6 +830,35 @@ it.each(['disposed', 'cancelled', 'connection-lost'] as const)('retains the firs
     expect(JSON.stringify(events)).not.toContain('private')
   } finally {
     diagnostics.unsubscribe(capture)
+    await f.cleanup()
+  }
+})
+
+it('keeps status scoped to the owning session and omits credentials, private paths and messages', async () => {
+  const secret = 'fake-private-token'
+  const f = fixture(secret)
+  const report = () => JSON.parse(f.adapter.diagnosticReport(f.session))
+  try {
+    await f.start()
+    expect(report()).toMatchObject({ state: 'tool', calls: 1, pending: true, effectiveWindow: null })
+    expect(JSON.parse(f.adapter.diagnosticReport({}))).toEqual({ state: 'unknown' })
+    const resumed = f.start(true, undefined, 'stop')
+    await tick()
+    for (let i = 0; i < 2; i++) f.send({ method: 'item/completed', params: {
+      threadId: 't', turnId: 'u', item: { type: 'contextCompaction', id: secret },
+    } })
+    f.send({ method: 'thread/tokenUsage/updated', params: {
+      threadId: 't', turnId: 'u', tokenUsage: { modelContextWindow: 258400,
+        last: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 1 } },
+    } })
+    f.finishReply()
+    await resumed
+    expect(report()).toMatchObject({ state: 'completed', pending: false, calls: 1, repliesToAdapter: 1,
+      effectiveWindow: 258400, lastCallTokens: 13, compactions: 1 })
+    for (const value of [secret, process.cwd(), 'secret reply', 'cancel']) {
+      expect(f.adapter.diagnosticReport(f.session)).not.toContain(value)
+    }
+  } finally {
     await f.cleanup()
   }
 })

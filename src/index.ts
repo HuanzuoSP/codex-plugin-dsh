@@ -90,6 +90,14 @@ export function apply(ctx: Context, config: Config): void {
     description: 'Show the Codex account limits and credit balance',
     handler: (invocation: CommandInvocation): Promise<CommandResult> => readUsageCommand(adapter, invocation),
   }), 'codex-plugin-dsh: usage command')
+  ctx.effect(() => ctx.commands.register({
+    name: 'codex-status',
+    description: 'Show the current session’s redacted Codex turn, tools, compaction and context metrics',
+    handler: async (invocation: CommandInvocation): Promise<CommandResult> => {
+      if (invocation.rawInput.trim()) return { kind: 'error', text: 'Usage: /codex-status' }
+      return { kind: 'success', text: adapter.diagnosticReport(invocation.agent.session) }
+    },
+  }), 'codex-plugin-dsh: status command')
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start') adapter.beginSessionTurn(String(session.header.id), event.data.turn)
     if (event.type === 'turn/end') adapter.closeSession(String(session.header.id), event.data.turn)
