@@ -1,0 +1,72 @@
+## Host / DSH_TEST_XMAKE=1
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > releases the remaining jobs after the first wait-any wake 73ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > admits both wait records on a fresh persistence reader 0ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > reports a missing job at registration without repeatedly prompting 6ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > bounds repeated wait calls on mock to 1 requests including receipt delivery 71ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > bounds repeated wait calls on codex-app-server to 2 requests including receipt delivery 62ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > blocks once with the missing record after a registry disappears 62ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > spends no rounds for 30 minutes and consumes duplicate notifications once 10ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > rechecks any after restart, including prior failure and cancellation 8ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > rechecks all after restart, including prior failure and cancellation 59ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > does not wake paused or replacement goals 62ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > wakes only for the requested tool 62ms
+ ✓ |thread-safe| packages/goal/goal-round-driver/tests/goal-round-driver.spec.ts > explicit goal dependencies > runs an actual background Xmake task 653ms
+ Test Files  6 passed (6)
+      Tests  176 passed (176)
+   Start at  20:11:31
+   Duration  9.18s (transform 8.25s, setup 903ms, import 14.52s, tests 6.75s, environment 0ms)
+## Plugin / RUN_CODEX_WIRE=1
+ ✓ tests/history.spec.ts > prepareCodexHistory > uses all trailing user messages as a fresh turn 5ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > passes current images to App Server as inline turn input 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > pins the newest compatible Codex checkpoint 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rebuilds legacy checkpoints without system signature to establish thread invariants 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > preserves the thread checkpoint across multiple user turns 0ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > requires the same durable call and result, including when a new user message follows 7ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rejects stale, duplicated and inconsistently attributed tool results 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > does not treat unrelated tool output as a pending Codex dynamic call 0ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > imports intervening completed text and tool history 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rejects an unbound Codex tool step even with later user input 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rebuilds importable DSH history when a caller discards the checkpoint 0ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > imports historical user and tool-result images as inline Responses items 0ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > omits foreign reasoning while preserving the assistant answer 0ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rebuilds from visible history after an interrupted reply, even with an older checkpoint 1ms
+ ✓ tests/history.spec.ts > prepareCodexHistory > rejects an explicitly incompatible checkpoint 0ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery before #0 1187ms
+ ✓ tests/wire-recovery.spec.ts > isolated App Server policy recover 1872ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery written #1 1049ms
+ ✓ tests/wire-recovery.spec.ts > isolated App Server policy deny 1207ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery receipt #2 1928ms
+ ✓ tests/wire-recovery.spec.ts > isolated App Server policy empty 1266ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery recorded #3 1837ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery compact #4 2354ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery before #5 1003ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery written #6 1008ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery receipt #7 1546ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery recorded #8 1642ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery compact #9 2522ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery before #10 1193ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery written #11 934ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery receipt #12 1571ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery recorded #13 1848ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery compact #14 2665ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery readonly #15 1799ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery revoked #16 941ms
+ ✓ tests/recovery-interrupt.spec.ts > isolated recovery session #17 940ms
+ Test Files  3 passed (3)
+      Tests  36 passed (36)
+   Start at  20:10:40
+   Duration  29.63s (transform 407ms, setup 0ms, import 1.80s, tests 32.34s, environment 0ms)
+## Source probe
+early failure + foreign b: { ready: true, reason: 'a=failed' } { ready: false, reason: 'Missing job record: b' }
+10 duplicates + stale wake: retained w2
+resume revision=2; human input cleared wait
+matching receipt: accepted
+thread: refused
+turn: refused
+missing: refused
+duplicate: refused
+call: refused
+tool: refused
+revision: refused
+result: refused
+incomplete: refused

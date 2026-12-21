@@ -1,0 +1,17 @@
+✔ control across three boots (1.3307ms)
+✔ early across three boots (0.1455ms)
+✔ during across three boots (0.1114ms)
+✔ before across three boots (0.0978ms)
+✔ handoff across three boots (0.0999ms)
+✔ recorded across three boots (0.0826ms)
+✔ revoked across three boots (0.0841ms)
+✔ synthetic running and missing records need positive evidence (0.1291ms)
+✔ ambiguous join fails closed (0.1653ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 150.8566
