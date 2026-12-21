@@ -117,6 +117,11 @@ stream_max_retries = 0
           await expect(readFile(marker)).rejects.toMatchObject({ code: 'ENOENT' })
           return
         }
+        if (stage === 'recover') {
+          // The process was disposed before it could confirm receipt. No anonymous replay.
+          await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(/pending verification/i)
+          continue
+        }
         for await (const chunk of stream) step.push(chunk)
         if (stage === 'deny') {
           expect(step.blocks().some(b => b.type === 'tool-call')).toBe(false)
@@ -135,7 +140,7 @@ stream_max_retries = 0
       }
     }
     if (scenario === 'recover') expect(await readFile(marker, 'utf8')).toBe('once')
-    expect(receipts).toEqual([0, scenario === 'recover' ? 1 : 0])
+    expect(receipts).toEqual(scenario === 'recover' ? [0] : [0, 0])
     if (scenario === 'empty') {
       expect(outer).toEqual([[], []])
       return
@@ -144,7 +149,7 @@ stream_max_retries = 0
       for (const names of outer) expect([...names].sort()).toEqual(['functions.exec', 'functions.wait'])
     }
     const expected = process.env.WIRE_MODEL_CATALOG ? 'dsh__append_probe' : 'dsh.append_probe'
-    expect(catalogs).toEqual([[expected], [expected]])
+    expect(catalogs).toEqual(scenario === 'recover' ? [[expected]] : [[expected], [expected]])
   } finally {
     server.close()
     await ctx.fiber.dispose()

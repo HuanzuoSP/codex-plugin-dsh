@@ -25,7 +25,7 @@ import {
   type AppServerConnectionObserver,
   type AppServerNotification,
 } from './app-server.ts'
-import { prepareCodexHistory, type CodexReplayState } from './history.ts'
+import { assertRecordedToolResult, prepareCodexHistory, type CodexReplayState } from './history.ts'
 import { attachmentDataUrl } from './images.ts'
 import {
   codexDynamicToolCall,
@@ -825,11 +825,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
         // Every operation owns a fresh App Server subprocess. A checkpointed
         // thread is on disk, but it is not in this process's ThreadManager
         // until thread/resume hydrates it.
-        const resumed = await connection.request('thread/resume', { ...threadConfig, threadId, excludeTurns: true }, signal)
+        const resumed = await connection.request('thread/resume', { ...threadConfig, threadId, excludeTurns: history.toolOutput === undefined }, signal)
         requireToolPolicy(resumed, toolSignature)
         if (object(resumed.thread, 'resumed thread').id !== threadId) {
           throw new Error('codex-plugin-dsh: App Server returned a different thread ID on resume')
         }
+        // Anonymous turn/start.toolOutput cannot prove which call would receive it.
+        if (history.toolOutput !== undefined) assertRecordedToolResult(history, resumed.thread)
       }
       if (history.checkpoint === undefined && history.injectItems.length > 0) {
         await connection.request('thread/inject_items', {
@@ -840,7 +842,6 @@ export class CodexAppServerAdapter extends LlmAdapter {
       const turnResult = await connection.request('turn/start', {
         threadId,
         input: history.turnInput,
-        ...history.toolOutput === undefined ? {} : { toolOutput: history.toolOutput },
         model: options.model,
         ...options.reasoningEffort === undefined ? {} : { effort: options.reasoningEffort },
       }, signal)

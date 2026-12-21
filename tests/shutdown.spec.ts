@@ -20,6 +20,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   const signal = new AbortController()
   const modelRequests: string[] = []
   const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  let recordedTurns: unknown[] = []
   let wireTool = tool
   const call = (id: number) => send({
     id, method: 'item/tool/call',
@@ -53,7 +54,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
       return
     }
     const result = method === 'thread/start' ? { thread: { id: 't' } }
-      : method === 'thread/resume' ? { thread: { id: resumedThreadId } }
+      : method === 'thread/resume' ? { thread: { id: resumedThreadId, turns: recordedTurns } }
       : method === 'turn/start' ? { turn: { id: 'u' } } : {}
     if (method === 'thread/start' || method === 'thread/resume') {
       const policy = { ...params.toolSourcePolicy }
@@ -99,6 +100,12 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   return {
     adapter, approval, send, start, cleanup, stdin, stdout, signal, sessionId, finishReply,
     terminate, done, call, write, modelRequests, subprocess: ctx.subprocess,
+    recordResult: (turnId: string, id: string, args: object, text: string) => {
+      recordedTurns = [{ id: turnId, status: 'interrupted', items: [{
+        type: 'dynamicToolCall', namespace: 'dsh', tool, id, arguments: args,
+        status: 'completed', success: true, contentItems: [{ type: 'inputText', text }],
+      }] }]
+    },
     setSessionMessages: (messages: readonly Message[]) => { sessionMessages = messages },
   }
 }
@@ -565,13 +572,14 @@ it.each([1, 2])('recovers tool step %i in a new process without a previous final
   }
   const restarted = fixture('lookup', 't', false)
   try {
+    restarted.recordResult('u', String(count), {}, 'saved')
     restarted.setSessionMessages(transcript)
     await restarted.start(true, undefined, 'stop')
     const frames = restarted.write.mock.calls.filter(([data]) => String(data).trim()).map(([data]) => JSON.parse(String(data)))
       .filter(frame => /^(thread\/|turn\/start)/.test(frame.method))
     expect(frames.map(frame => frame.method)).toEqual(['thread/resume', 'turn/start'])
     expect(frames[1].params).toMatchObject({
-      threadId: 't', input: [], toolOutput: { namespace: 'dsh', name: 'lookup', output: 'saved', retain: true },
+      threadId: 't', input: [],
     })
   } finally {
     await restarted.cleanup()
@@ -634,6 +642,7 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
   const f = fixture('lookup', scenario === 'thread' ? 'unexpected' : 't')
   try {
     const callId = ToolCallId(scenario === 'duplicate' ? '1' : 'lookup-call')
+    f.recordResult('current-turn', String(callId), { key: 'value' }, 'persisted result')
     const checkpoint = createAssistantMessage({
       content: [{ type: 'text', text: 'prior answer' }],
       source: {
@@ -720,8 +729,8 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
     expect(startRequest?.params).toMatchObject({
       threadId: 't',
       input: [],
-      toolOutput: { namespace: 'dsh', name: 'lookup', output: 'persisted result', retain: true },
     })
+    expect(startRequest?.params).not.toHaveProperty('toolOutput')
     const resumeRequest = f.write.mock.calls
       .flatMap(([data]) => {
         try {
@@ -732,7 +741,7 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
       })
       .find(frame => frame.method === 'thread/resume')
     expect(resumeRequest?.params).toMatchObject({
-      threadId: 't', excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'on-request',
+      threadId: 't', excludeTurns: false, sandbox: 'read-only', approvalPolicy: 'on-request',
       developerInstructions: expect.stringContaining('dsh dynamic-tool namespace'),
       config: { features: { shell_tool: false, unified_exec: false }, web_search: 'disabled' },
     })

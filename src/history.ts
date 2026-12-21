@@ -1,5 +1,7 @@
 /** DSH message history mapping and durable Codex thread checkpoints. */
 
+import { isDeepStrictEqual } from 'node:util'
+import { codexDynamicToolResult } from './tools.ts'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
 import type { ContentBlock, Message, RequestMessage, ToolResultMessage } from '@deepseek-ai/dsh-llm'
 
@@ -38,12 +40,10 @@ export interface PreparedCodexHistory {
   readonly checkpoint?: CodexReplayState
   readonly injectItems: readonly Record<string, unknown>[]
   readonly turnInput: readonly (CodexTextInput | CodexImageInput)[]
-  /** Tool output recovered from the durable DSH transcript after an App Server restart. */
-  readonly toolOutput?: {
-    readonly namespace: 'dsh'
+  /** Local evidence for comparison only. Never send as turn/start.toolOutput (no call ID). */
+  readonly toolOutput?: Awaited<ReturnType<typeof codexDynamicToolResult>>['response'] & {
     readonly name: string
-    readonly output: string | Record<string, unknown>[]
-    readonly retain: true
+    readonly arguments: unknown
   }
 }
 
@@ -84,7 +84,7 @@ function latestCheckpoint(
     const state = replayState(message.source.replayState)
     const toolStep = message.content.some(block => block.type === 'tool-call')
     if (state === undefined) {
-      if (toolStep) continue
+      if (toolStep) throw new Error('codex-plugin-dsh: missing tool checkpoint, pending verification')
       // DSH can persist a streamed prefix without replay state on cancellation.
       // deriveMessages() omits the event's interrupted flag. Rebuild from the
       // full transcript on new input, never resume across this gap.
@@ -116,27 +116,26 @@ function isCurrentTurnInput(message: RequestMessage): boolean {
     && message.content.every(block => block.type === 'text' || block.type === 'image')
 }
 
-async function recoveredToolOutput(
-  messages: readonly RequestMessage[],
-  provider: string,
-  resolveImageUrl: CodexImageUrlResolver,
-  codexToolNames?: ReadonlyMap<string, string>,
-): Promise<PreparedCodexHistory['toolOutput']> {
-  const result = messages.at(-1)
-  if (result?.role !== 'tool' || result.source.kind !== 'tool') return undefined
-  // turn/start.toolOutput carries a name but no call ID. Only the immediately
-  // preceding single-call step can establish an unambiguous match.
-  const message = messages.at(-2)
-  if (message?.role !== 'assistant' || message.source.kind !== 'model' || message.source.provider !== provider) return undefined
-  const calls = message.content.filter(block => block.type === 'tool-call')
-  const call = calls[0]
-  if (calls.length !== 1 || !call || call.id !== result.toolCallId || call.id !== result.source.callId) return undefined
-  return {
-    namespace: 'dsh',
-    name: codexToolNames?.get(call.name) ?? call.name,
-    output: await toolOutput(result, resolveImageUrl),
-    retain: true,
-  }
+/** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
+export function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void {
+  const { checkpoint, toolOutput } = history
+  const fail = new Error('codex-plugin-dsh: tool receipt pending verification, refusing automatic replay')
+  const record = thread as { id?: unknown; turns?: unknown } | null
+  if (!checkpoint?.pendingCallId || !toolOutput || record?.id !== checkpoint.threadId ||
+    !Array.isArray(record.turns)) throw fail
+  const turn = record.turns.at(-1)
+  if (turn?.id !== checkpoint.turnId || !Array.isArray(turn.items) ||
+    record.turns.some(t => !Array.isArray(t?.items)) ||
+    record.turns.filter(t => t.id === checkpoint.turnId).length !== 1) throw fail
+  const matches = record.turns.flatMap(t => t.items).filter(item => item?.id === checkpoint.pendingCallId)
+  const item = matches[0]
+  // Interrupted requests can also leave failed, empty cancellation records.
+  if (matches.length !== 1 || !turn.items.includes(item) || item.type !== 'dynamicToolCall' ||
+    item.namespace !== 'dsh' || item.tool !== toolOutput.name ||
+    !isDeepStrictEqual(item.arguments, toolOutput.arguments) ||
+    item.status !== (toolOutput.success ? 'completed' : 'failed') || item.success !== toolOutput.success ||
+    (!item.success && toolOutput.contentItems.length === 0) ||
+    !isDeepStrictEqual(item.contentItems, toolOutput.contentItems)) throw fail
 }
 
 async function inputContent(
@@ -251,40 +250,42 @@ export async function prepareCodexHistory(
   ignoreCheckpoint = false,
   codexToolNames?: ReadonlyMap<string, string>,
 ): Promise<PreparedCodexHistory> {
-  const checkpoint = ignoreCheckpoint ? undefined : latestCheckpoint(messages, provider)
+  const latest = latestCheckpoint(messages, provider)
+  const checkpoint = ignoreCheckpoint ? undefined : latest
+  if (ignoreCheckpoint && latest?.state.pendingCallId !== undefined) {
+    throw new Error('codex-plugin-dsh: cannot rebuild a pending tool checkpoint')
+  }
   const pending = checkpoint === undefined ? messages : messages.slice(checkpoint.pendingStart)
   let inputStart = pending.length
   while (inputStart > 0 && isCurrentTurnInput(pending[inputStart - 1] as RequestMessage)) inputStart -= 1
   const historical = pending.slice(0, inputStart)
   const current = pending.slice(inputStart)
-  if (checkpoint?.state.toolPolicyVersion === 1) {
-    const id = checkpoint.state.pendingCallId
-    const step = historical[0]
-    const calls = step?.role === 'assistant' ? step.content.filter(block => block.type === 'tool-call') : []
-    if (id !== undefined || (calls.length > 0 && step?.role === 'assistant' && step.source.kind === 'model' && step.source.provider === provider)) {
-      const result = historical[1]
-      if (!id || calls.length !== 1 || calls[0]?.id !== id ||
-        step?.role !== 'assistant' || step.source.kind !== 'model' || replayState(step.source.replayState)?.pendingCallId !== id ||
-        result?.role !== 'tool' || result.source.kind !== 'tool' || result.toolCallId !== id || result.source.callId !== id) {
-        throw new Error('codex-plugin-dsh: unknown tool outcome or mismatched call checkpoint; refusing automatic replay')
-      }
+  let toolOutput: PreparedCodexHistory['toolOutput']
+  const state = checkpoint?.state
+  const step = historical[0]
+  const calls = step?.role === 'assistant' && step.source.kind === 'model' && step.source.provider === provider
+    ? step.content.filter(block => block.type === 'tool-call') : []
+  if (state && (state.pendingCallId !== undefined || calls.length)) {
+    const id = state.pendingCallId
+    const result = historical[1]
+    const call = calls[0]
+    if (!id || state.toolPolicyVersion !== 1 || !state.toolSignature || !state.systemSignature ||
+      calls.length !== 1 || !call || call.id !== id || historical.length !== 2 ||
+      result?.role !== 'tool' || result.source.kind !== 'tool' || result.toolCallId !== id ||
+      result.source.callId !== id || messages.slice(0, checkpoint?.pendingStart).some(message =>
+        message.role === 'tool' ? message.toolCallId === id || message.source.callId === id :
+          message.role === 'assistant' && message.content.some(block => block.type === 'tool-call' && block.id === id))) {
+      throw new Error('codex-plugin-dsh: unknown tool outcome or mismatched call checkpoint, pending verification')
     }
-    if (!current.length && historical.some(message => message.role === 'tool') &&
-      (!id || historical.length !== 2)) {
-      throw new Error('codex-plugin-dsh: missing or ambiguous tool call checkpoint; refusing automatic replay')
-    }
+    const name = codexToolNames?.get(call.name)
+    if (!name) throw new Error('codex-plugin-dsh: tool catalog missing pending tool')
+    const { response } = await codexDynamicToolResult([result], id, resolveImageUrl)
+    toolOutput = { ...response, name, arguments: JSON.parse(call.arguments) }
+    if (!current.length) return { checkpoint: state, injectItems: [], turnInput: [], toolOutput }
   }
-  if (current.length === 0) {
-    if (checkpoint !== undefined) {
-      const toolOutput = await recoveredToolOutput(historical, provider, resolveImageUrl, codexToolNames)
-      if (toolOutput !== undefined) {
-        return { checkpoint: checkpoint.state, injectItems: [], turnInput: [], toolOutput }
-      }
-      if (historical.some(message => message.role === 'tool')) {
-        throw new Error(
-          'codex-plugin-dsh: DSH has tool results but no matching Codex dynamic-tool call to resume; refusing to replay unrelated history.',
-        )
-      }
+  if (!current.length) {
+    if (historical.some(message => message.role === 'tool')) {
+      throw new Error('codex-plugin-dsh: no matching Codex dynamic-tool call checkpoint, pending verification')
     }
     throw new Error('codex-plugin-dsh: the current Codex turn has no user input')
   }
@@ -304,7 +305,8 @@ export async function prepareCodexHistory(
   }
   return {
     ...checkpoint === undefined ? {} : { checkpoint: checkpoint.state },
-    injectItems: await responseItems(historical, resolveImageUrl, codexToolNames),
+    ...toolOutput ? { toolOutput } : {},
+    injectItems: toolOutput ? [] : await responseItems(historical, resolveImageUrl, codexToolNames),
     turnInput,
   }
 }

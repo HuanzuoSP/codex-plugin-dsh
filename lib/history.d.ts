@@ -1,4 +1,5 @@
 /** DSH message history mapping and durable Codex thread checkpoints. */
+import { codexDynamicToolResult } from './tools.js';
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
 import type { RequestMessage } from '@deepseek-ai/dsh-llm';
 /** Replay data persisted on each successful DSH assistant message. */
@@ -32,14 +33,14 @@ export interface PreparedCodexHistory {
     readonly checkpoint?: CodexReplayState;
     readonly injectItems: readonly Record<string, unknown>[];
     readonly turnInput: readonly (CodexTextInput | CodexImageInput)[];
-    /** Tool output recovered from the durable DSH transcript after an App Server restart. */
-    readonly toolOutput?: {
-        readonly namespace: 'dsh';
+    /** Local evidence for comparison only. Never send as turn/start.toolOutput (no call ID). */
+    readonly toolOutput?: Awaited<ReturnType<typeof codexDynamicToolResult>>['response'] & {
         readonly name: string;
-        readonly output: string | Record<string, unknown>[];
-        readonly retain: true;
+        readonly arguments: unknown;
     };
 }
+/** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
+export declare function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void;
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
 export declare function responseItems(messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, codexToolNames?: ReadonlyMap<string, string>): Promise<readonly Record<string, unknown>[]>;
 /**

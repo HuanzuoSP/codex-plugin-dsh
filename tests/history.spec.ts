@@ -11,6 +11,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import {
+  assertRecordedToolResult,
   prepareCodexHistory,
   responseItems,
   type CodexReplayState,
@@ -109,39 +110,39 @@ describe('prepareCodexHistory', () => {
       .resolves.toMatchObject({ checkpoint: first, injectItems: [], turnInput: [{ text: 'second' }] })
   })
 
-  it('recovers a completed DSH tool result into the original Codex thread', async () => {
-    const state = checkpoint()
-    const completed = createAssistantMessage({
-      content: [{ type: 'text', text: 'prior answer' }],
+  it('requires the same durable call and result, including when a new user message follows', async () => {
+    const id = ToolCallId('pending')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'mcp__search', arguments: '{"q":"x"}' }],
       source: { provider, model: 'gpt-test', replayState: state },
     })
-    const callId = ToolCallId('call-pending')
-    const call = createAssistantMessage({
-      content: [{ type: 'tool-call', id: callId, name: 'mcp__search', arguments: '{"query":"weather"}' }],
-      source: { provider, model: 'gpt-test' },
-    })
     const result = createToolResultMessage({
-      callId,
-      content: [{ type: 'text', text: 'side effect completed' }],
-      isError: false,
+      callId: id, content: [{ type: 'text', text: 'saved' }], isError: false,
     })
-    await expect(prepareCodexHistory(
-      [user('original request'), completed, user('search weather'), call, result],
-      provider,
-      resolveImageUrl,
-      false,
-      new Map([['mcp__search', 'dsh_mcp__search']]),
-    )).resolves.toEqual({
-      checkpoint: state,
-      injectItems: [],
-      turnInput: [],
-      toolOutput: {
-        namespace: 'dsh',
-        name: 'dsh_mcp__search',
-        output: 'side effect completed',
-        retain: true,
-      },
-    })
+    const prepare = (messages: Message[], rebuild = false) => prepareCodexHistory(messages, provider,
+      resolveImageUrl, rebuild, new Map([['mcp__search', 'alias']]))
+    const item = { id, type: 'dynamicToolCall', namespace: 'dsh', tool: 'alias', arguments: { q: 'x' },
+      status: 'completed', contentItems: [{ type: 'inputText', text: 'saved' }], success: true }
+    const turn = { id: state.turnId, items: [item] }
+    const thread = { id: state.threadId, turns: [turn] }
+    for (const tail of [[], [user('continue')]]) {
+      await expect(prepare([call, ...tail])).rejects.toThrow(/unknown tool outcome/)
+      await expect(prepare([call, result, ...tail], true)).rejects.toThrow(/pending tool checkpoint/)
+      await expect(prepare([call, result, call, result, ...tail])).rejects.toThrow(/unknown tool outcome/)
+      const history = await prepare([call, result, ...tail])
+      expect(history.injectItems).toEqual([])
+      expect(history.turnInput).toHaveLength(tail.length)
+      expect(() => assertRecordedToolResult(history, thread)).not.toThrow()
+      for (const bad of [{ id: 'other' }, { namespace: 'other' }, { tool: 'other' }, { arguments: {} },
+        { status: 'inProgress' }, { success: false }, { contentItems: [] }]) {
+        expect(() => assertRecordedToolResult(history, { ...thread, turns: [{ ...turn, items: [{ ...item, ...bad }] }] }))
+          .toThrow(/pending verification/)
+      }
+      for (const turns of [[], [turn, turn], [{ ...turn, id: 'wrong' }], [{ ...turn, items: [item, item] }]]) {
+        expect(() => assertRecordedToolResult(history, { ...thread, turns })).toThrow(/pending verification/)
+      }
+    }
   })
 
   it('rejects stale, duplicated and inconsistently attributed tool results', async () => {
@@ -167,7 +168,7 @@ describe('prepareCodexHistory', () => {
       [call('old'), { ...result, source: { ...result.source, callId: ToolCallId('other') } }],
     ]) {
       await expect(prepareCodexHistory([completed, ...tail], provider, resolveImageUrl))
-        .rejects.toThrow('no matching Codex dynamic-tool call')
+        .rejects.toThrow(/checkpoint/)
     }
   })
 
@@ -225,7 +226,7 @@ describe('prepareCodexHistory', () => {
     ])
   })
 
-  it('continues from the last checkpoint across an intermediate Codex tool step', async () => {
+  it('rejects an unbound Codex tool step even with later user input', async () => {
     const state = checkpoint()
     const completed = createAssistantMessage({
       content: [{ type: 'text', text: 'prior answer' }],
@@ -245,20 +246,7 @@ describe('prepareCodexHistory', () => {
       [user('old'), completed, call, result, user('next')],
       provider,
       resolveImageUrl,
-    )).resolves.toEqual({
-      checkpoint: state,
-      injectItems: [
-        {
-          type: 'function_call',
-          call_id: 'call-pending',
-          name: 'echo',
-          arguments: '{"text":"x"}',
-          status: 'completed',
-        },
-        { type: 'function_call_output', call_id: 'call-pending', output: 'x' },
-      ],
-      turnInput: [{ type: 'text', text: 'next', text_elements: [] }],
-    })
+    )).rejects.toThrow(/checkpoint/)
   })
 
   it('rebuilds importable DSH history when a caller discards the checkpoint', async () => {
