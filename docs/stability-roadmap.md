@@ -89,3 +89,11 @@ M1 先确定事件字段，M2 可据此开发。M3 打包可与 M2 并行。M4 �
 | 2026-12-21 / plugin-Z3OpeL | M1.3–4，真实 B4 CLI + 本地回环，直接和 Astra 嵌套 | RUN_CODEX_WIRE=1，vitest.candidate.mjs，任务 bash-4988a09191af4a11 | 两种模式各 121 项通过。四个中断点各重复三次，另测拒写、撤权、会话错配 | tests/recovery-interrupt.spec.ts | 拒写使用 Node 权限。DSH 记录在内存重建，桌面重启另验 |
 
 恢复规则补充：当前 CLI 的 turn/start.toolOutput 不带调用 ID。进程中断后无法证明原请求仍在等待，故禁止匿名回填。仅当 thread/resume 的原始回合中存在唯一匹配的已完成记录，且工具名、参数、结果与状态一致时继续。其他情况提示待核对，不自动重发。若回退至 B4，先隔离所有未对账的线程，不能让旧插件自动续跑。
+
+## 阶段复核记录
+
+- M2 的实现位于 seam 提交 `91b28eaa89`。Windows Node 24.22.3 下 Goal 测试 173 项通过，覆盖 30 分钟模拟等待、重复唤醒、恢复、撤销、用户插话、依赖丢失和真实 Xmake 后台任务。恢复的 Goal 保持未启动状态，需显式恢复。首次封装的桌面归档 `53268f5b` 在包含等待事件的会话重启时出现 SessionFormatUnsupportedError，禁止发布此归档。
+- M3 的插件提交为 `aab75a0`。候选 plugin-6bpHWr 的七个测试文件通过 122 项。输入 `/codex-status` 查看当前会话最近一次回合的脱敏状态，命令本身不发起推理。会话对象释放后不保留快照。threadRef、turnRef、callRef 是截断摘要。repliesToAdapter 只表示交给插件的数量，recoveredReceiptVerified 表示恢复时与持久记录核对成功。catalogWindow 是目录值，effectiveWindow 是服务端上报值，lastCallTokens 为最近一次模型调用的输入输出总数，未知值为 null。compactions 仅统计该回合内观察到的独立压缩项。state 区分等待工具、等待模型、失败、取消、超时、连接中断和待核对。
+- M3 的打包入口位于 dsh-codex-agent 提交 `5ebf6b4` 的 scripts/dsh-portable。候选包 `m3-UqEXzW` 在本机校验 13,940 个文件，通过隔离 Host 冷启动、UCRT64、一次回环压缩、同线程恢复和只读拒写。该包使用原版桌面归档，不能用于验证 M2。尚未在无源码的独立 Windows 主机验证。
+- M4 隔离回退演练任务 `bash-696ec216709840ce`，临时清单指纹 `a82a55d0184b126f6e68902028dcd79f4591c2be36eebdaf28fd039a4f9d38c9`。用 scripts/rehearse-upgrade.mjs 在合成 B4 配置上切换两个插件、CLI 路径和锁文件，候选 Host 两次启动成功，回退后旧 Host 两次启动成功，标记仍只有一个 x。未触碰正式配置。三会话对比见[并发记录](concurrent.md)。
+- M5 入口及复现参数见[版本矩阵](compat.md)，提交 `36d1fc7`。单元测试 2 项，离线矩阵 14 项通过。每次更换候选需重新生成指纹，不能套用以前的通过结论。

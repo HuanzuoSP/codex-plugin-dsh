@@ -40,12 +40,18 @@ export function planProfile(profile, cli, plugin, bash) {
   assert.notEqual(previous, executable)
   patch = once(patch, line[1], executable)
   const registry = patch.match(/^    default: standard\r?\n    selectedDefault: codex\r?\n/m)?.[0]
-  assert.ok(registry)
-  patch = once(patch, registry, registry.replace('standard', 'bash-ucrt64').replace('codex', 'bash-ucrt64'))
+  if (registry) {
+    patch = once(patch, registry, registry.replace('standard', 'bash-ucrt64').replace('codex', 'bash-ucrt64'))
+  } else {
+    assert.match(patch, /^    default: bash-ucrt64\r?\n    selectedDefault: bash-ucrt64\r?$/m)
+  }
   const preset = patch.match(/^- id: bash-ucrt64-presets\r?\n  name: dsh-bash-ucrt64\/presets\r?\n  config:(\r?\n)/m)?.[0]
   assert.ok(preset)
   const nl = preset.endsWith('\r\n') ? '\r\n' : '\n'
-  patch = once(patch, preset, preset + '    providerManagedCompaction: true' + nl)
+  const section = patch.slice(patch.indexOf(preset) + preset.length).split(/^- /m)[0]
+  const compaction = section.match(/^    providerManagedCompaction:.*$/gm) ?? []
+  if (!compaction.length) patch = once(patch, preset, preset + '    providerManagedCompaction: true' + nl)
+  else assert.deepEqual(compaction, ['    providerManagedCompaction: true'])
   return { previous, executable, links, files: {
     'package.json': manifest, 'pnpm-lock.yaml': lock, 'cordis.patch.yml': patch,
   } }

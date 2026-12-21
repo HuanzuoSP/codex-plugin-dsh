@@ -11,7 +11,7 @@ assert.equal(dirname(base), realpathSync(tmpdir()))
 assert.match(basename(base), /^dsh-b4-\w{6}$/)
 const desktop = resolve(process.env.DSH_SEAM_ROOT, 'apps/desktop')
 const { DesktopHostProcess } = await import(pathToFileURL(join(desktop, 'src/host-process.ts')).href)
-const bundle = join(desktop, '.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked')
+const bundle = process.env.DSH_TEST_DESKTOP || join(desktop, '.desktop-build/targets/win-x64/unsigned-artifacts/win-unpacked')
 const home = join(base, 'home')
 const profile = join(home, 'profiles/desktop')
 const environment = {
