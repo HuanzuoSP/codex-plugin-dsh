@@ -91,7 +91,8 @@ export function apply(ctx: Context, config: Config): void {
     handler: (invocation: CommandInvocation): Promise<CommandResult> => readUsageCommand(adapter, invocation),
   }), 'codex-plugin-dsh: usage command')
   ctx.on('session/event', (session, event) => {
-    if (event.type === 'turn/end') adapter.closeSession(String(session.header.id))
+    if (event.type === 'turn/start') adapter.beginSessionTurn(String(session.header.id), event.data.turn)
+    if (event.type === 'turn/end') adapter.closeSession(String(session.header.id), event.data.turn)
   })
   ctx.effect(() => () => adapter.dispose(), 'codex-plugin-dsh: close active App Server turns')
 }

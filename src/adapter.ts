@@ -178,7 +178,11 @@ class ActiveTurnQueue {
 // Opt-in metadata only. Never publish prompts, tool arguments, schemas or outputs.
 const toolDiagnostics = channel('codex-plugin-dsh.tool-turn')
 
+type CloseCause = 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost'
+
 interface ActiveCodexTurn {
+  readonly toolCount: number
+  readonly startedAt: number
   readonly seenCalls: Set<string>
   readonly resumed: boolean
   calls: number
@@ -393,6 +397,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     subscribers: number
   } | undefined
   private readonly lifetime = new AbortController()
+  private readonly sessionTurns = new Map<string, number>()
   private readonly starting = new Map<string, AbortController>()
   private readonly connections = new Set<CodexAppServerConnection>()
   private readonly activeTurns = new Map<string, ActiveCodexTurn>()
@@ -565,6 +570,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       active.finalOutput = false
     }
     let keepAlive = false
+    let completed = false
     try {
       for (;;) {
         const event = await active.events.next(active.signal)
@@ -705,19 +711,12 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (!active.finalOutput) throw new Error('codex-plugin-dsh: App Server completed without a final answer or image')
         if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-        if (toolDiagnostics.hasSubscribers) {
-          const count = options.tools?.length ?? 0
-          toolDiagnostics.publish({
-            threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
-            catalog: active.replayState.toolSignature, count, calls: active.calls, failures: active.failures,
-            outcome: active.failures ? 'tool-error' : active.calls ? 'called' : count ? 'no-call' : 'empty-catalog',
-          })
-        }
+        completed = true
         yield { type: 'finish', reason: { kind: 'stop' }, replayState: { response: active.replayState } }
         return
       }
     } finally {
-      if (!keepAlive) await this.closeTurn(active)
+      if (!keepAlive) await this.closeTurn(active, completed ? 'completed' : 'failed')
     }
   }
 
@@ -849,6 +848,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
       turnId = string(turn.id, 'turn id')
       let active!: ActiveCodexTurn
       active = {
+        toolCount: availableTools.size,
+        startedAt: Date.now(),
         seenCalls: new Set(sessionMessages.flatMap(message => message.role === 'assistant'
           ? message.content.flatMap(block => block.type === 'tool-call' ? [String(block.id)] : []) : [])),
         resumed: history.checkpoint !== undefined,
@@ -877,7 +878,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
         resolveImageUrl,
         onAbort: () => {
           connection?.interrupt(threadId as string, turnId as string)
-          this.closeInBackground(active)
+          const cause = this.lifetime.signal.aborted ? 'disposed'
+            : controller.signal.aborted ? 'connection-lost'
+            : options.signal?.aborted ? 'cancelled' : 'timeout'
+          this.closeInBackground(active, cause)
         },
         blocks: new Map(),
         completedMessages: new Set(),
@@ -896,37 +900,64 @@ export class CodexAppServerAdapter extends LlmAdapter {
     }
   }
 
-  private async closeTurn(active: ActiveCodexTurn): Promise<void> {
+  private closeTurn(active: ActiveCodexTurn, cause: CloseCause): Promise<void> {
     if (active.closing !== undefined) return active.closing
-    const closing = this.finishCloseTurn(active)
-    active.closing = closing
-    return closing
+    // Install the latch before abort listeners or diagnostics can re-enter cleanup.
+    const closing = Promise.withResolvers<void>()
+    active.closing = closing.promise
+    void this.finishCloseTurn(active, cause).then(closing.resolve, closing.reject)
+    return closing.promise
   }
 
-  private async finishCloseTurn(active: ActiveCodexTurn): Promise<void> {
+  private async finishCloseTurn(active: ActiveCodexTurn, cause: CloseCause): Promise<void> {
     if (this.activeTurns.get(active.sessionId) === active) this.activeTurns.delete(active.sessionId)
     active.signal.removeEventListener('abort', active.onAbort)
-    const closed = new Error('codex-plugin-dsh: App Server turn closed before a pending DSH tool result was returned')
+    const pending = active.awaiting !== undefined
+    const closed = active.signal.aborted ? abortError(active.signal)
+      : new LlmError(pending
+        ? 'codex-plugin-dsh: DSH turn ended with a pending call; reconcile its result before retrying'
+        : 'codex-plugin-dsh: DSH turn ended', 'ABORTED')
     const closing = active.connection.close()
     active.controller.abort(closed)
     active.events.fail(closed)
+    if (toolDiagnostics.hasSubscribers) {
+      const outcome = cause !== 'completed' ? cause
+        : active.failures ? 'tool-error' : active.calls ? 'called' : active.toolCount ? 'no-call' : 'empty-catalog'
+      toolDiagnostics.publish({
+        threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
+        catalog: active.replayState.toolSignature, count: active.toolCount, calls: active.calls,
+        failures: active.failures, pending, outcome, elapsedMs: Date.now() - active.startedAt,
+      })
+    }
     await closing
   }
 
-  /** Close an unfinished App Server turn after the owning DSH turn ends. */
-  closeSession(sessionId: string): void {
-    this.starting.get(sessionId)?.abort()
-    const active = this.activeTurns.get(sessionId)
-    if (active !== undefined) this.closeInBackground(active)
+  /** A host turn spans multiple model steps. Ignore late ends from older turns. */
+  beginSessionTurn(sessionId: string, turn: number): void {
+    const previous = this.sessionTurns.get(sessionId)
+    if (previous !== undefined && previous >= turn) return
+    if (previous !== undefined) this.closeSession(sessionId, previous)
+    this.sessionTurns.set(sessionId, turn)
   }
 
-  private closeInBackground(active: ActiveCodexTurn): void {
-    void this.closeTurn(active).catch(error => console.error('codex-plugin-dsh: turn cleanup failed', error))
+  /** Close an unfinished App Server turn after the owning DSH turn ends. */
+  closeSession(sessionId: string, turn?: number): void {
+    const current = this.sessionTurns.get(sessionId)
+    if (turn !== undefined && current !== undefined && current !== turn) return
+    this.sessionTurns.delete(sessionId)
+    this.starting.get(sessionId)?.abort()
+    const active = this.activeTurns.get(sessionId)
+    if (active !== undefined) this.closeInBackground(active, 'session-ended')
+  }
+
+  private closeInBackground(active: ActiveCodexTurn, cause: CloseCause): void {
+    void this.closeTurn(active, cause).catch(error => console.error('codex-plugin-dsh: turn cleanup failed', error))
   }
 
   /** Dispose every App Server process retained across DSH tool execution. */
   async dispose(): Promise<void> {
-    this.lifetime.abort()
+    this.sessionTurns.clear()
+    this.lifetime.abort(new DOMException('codex-plugin-dsh: provider disposed', 'AbortError'))
     const results = await Promise.allSettled([...this.connections].map(connection => connection.close()))
     const failed = results.filter(result => result.status === 'rejected')
     if (failed.length) throw new AggregateError(failed.map(result => result.reason), 'App Server cleanup failed')

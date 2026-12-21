@@ -757,3 +757,70 @@ it('stops a child during initialization even when the output write is blocked', 
     await f.cleanup()
   }
 })
+
+it('does not report a missing tool result when closed after sending the reply', async () => {
+  const f = fixture()
+  try {
+    await f.start()
+    const reply = f.start(true)
+    await tick()
+    expect(f.write.mock.calls.some(([chunk]) => String(chunk).trim() && JSON.parse(String(chunk)).id === 1)).toBe(true)
+    f.adapter.closeSession(f.sessionId)
+    await expect(reply).rejects.toMatchObject({ code: 'ABORTED', message: expect.stringContaining('DSH turn ended') })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('ignores a delayed end from a previous DSH turn', async () => {
+  const f = fixture()
+  try {
+    f.adapter.beginSessionTurn(f.sessionId, 12)
+    await f.start()
+    f.adapter.closeSession(f.sessionId, 11)
+    f.finishReply()
+    await f.start(true, undefined, 'stop')
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('records a pending result once on repeated shutdown without exposing arguments', async () => {
+  const f = fixture()
+  const diagnostics = channel('codex-plugin-dsh.tool-turn')
+  const events: unknown[] = []
+  const capture = (event: unknown) => { events.push(event) }
+  diagnostics.subscribe(capture)
+  try {
+    await f.start()
+    f.adapter.closeSession(f.sessionId)
+    f.adapter.closeSession(f.sessionId)
+    await f.adapter.dispose()
+    expect(events).toMatchObject([{ outcome: 'session-ended', pending: true, calls: 1 }])
+    expect(JSON.stringify(events)).not.toContain('arguments')
+  } finally {
+    diagnostics.unsubscribe(capture)
+    await f.cleanup()
+  }
+})
+
+it.each(['disposed', 'cancelled', 'connection-lost'] as const)('retains the first shutdown source: %s', async cause => {
+  const f = fixture()
+  const diagnostics = channel('codex-plugin-dsh.tool-turn')
+  const events: unknown[] = []
+  const capture = (event: unknown) => { events.push(event) }
+  diagnostics.subscribe(capture)
+  try {
+    await f.start()
+    if (cause === 'disposed') await f.adapter.dispose()
+    if (cause === 'cancelled') f.signal.abort(new Error('private cancellation reason'))
+    if (cause === 'connection-lost') f.stdout.destroy(new Error('private pipe failure'))
+    await tick()
+    f.adapter.closeSession(f.sessionId)
+    expect(events).toMatchObject([{ outcome: cause, pending: true }])
+    expect(JSON.stringify(events)).not.toContain('private')
+  } finally {
+    diagnostics.unsubscribe(capture)
+    await f.cleanup()
+  }
+})
