@@ -40,6 +40,7 @@ function checkpoint(threadId = 'thread-1', turnId = 'turn-1'): CodexReplayState 
     turnId,
     sessionId: 'session-1',
     toolSignature: 'tools-1',
+    systemSignature: '["", "gpt-test"]',
   }
 }
 
@@ -86,6 +87,103 @@ describe('prepareCodexHistory', () => {
       injectItems: [],
       turnInput: [{ type: 'text', text: 'next', text_elements: [] }],
     })
+  })
+
+  it('rebuilds legacy checkpoints without system signature to establish thread invariants', async () => {
+    const { systemSignature: _systemSignature, ...legacy } = checkpoint()
+    const assistant = createAssistantMessage({
+      content: [{ type: 'text', text: 'legacy answer' }],
+      source: { provider, model: 'gpt-test', replayState: { response: legacy } },
+    })
+    await expect(prepareCodexHistory([user('old prompt'), assistant, user('new prompt')], provider, resolveImageUrl))
+      .resolves.toMatchObject({ checkpoint: { threadId: 'thread-1' }, injectItems: [], turnInput: [{ text: 'new prompt' }] })
+  })
+
+  it('preserves the thread checkpoint across multiple user turns', async () => {
+    const first = checkpoint()
+    const assistant = createAssistantMessage({
+      content: [{ type: 'text', text: 'first response' }],
+      source: { provider, model: 'gpt-test', replayState: { response: first } },
+    })
+    await expect(prepareCodexHistory([user('first'), assistant, user('second')], provider, resolveImageUrl))
+      .resolves.toMatchObject({ checkpoint: first, injectItems: [], turnInput: [{ text: 'second' }] })
+  })
+
+  it('recovers a completed DSH tool result into the original Codex thread', async () => {
+    const state = checkpoint()
+    const completed = createAssistantMessage({
+      content: [{ type: 'text', text: 'prior answer' }],
+      source: { provider, model: 'gpt-test', replayState: state },
+    })
+    const callId = ToolCallId('call-pending')
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id: callId, name: 'mcp__search', arguments: '{"query":"weather"}' }],
+      source: { provider, model: 'gpt-test' },
+    })
+    const result = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'side effect completed' }],
+      isError: false,
+    })
+    await expect(prepareCodexHistory(
+      [user('original request'), completed, user('search weather'), call, result],
+      provider,
+      resolveImageUrl,
+      false,
+      new Map([['mcp__search', 'dsh_mcp__search']]),
+    )).resolves.toEqual({
+      checkpoint: state,
+      injectItems: [],
+      turnInput: [],
+      toolOutput: {
+        namespace: 'dsh',
+        name: 'dsh_mcp__search',
+        output: 'side effect completed',
+        retain: true,
+      },
+    })
+  })
+
+  it('rejects stale, duplicated and inconsistently attributed tool results', async () => {
+    const completed = createAssistantMessage({
+      content: [{ type: 'text', text: 'answer' }],
+      source: { provider, model: 'test', replayState: checkpoint() },
+    })
+    const call = (id: string) => createAssistantMessage({
+      content: [{ type: 'tool-call', id: ToolCallId(id), name: 'lookup', arguments: '{}' }],
+      source: { provider, model: 'test' },
+    })
+    const result = createToolResultMessage({
+      callId: ToolCallId('old'), content: [{ type: 'text', text: 'old result' }], isError: false,
+    })
+    for (const tail of [
+      [call('old'), result, call('new'), result],
+      [call('old'), result, result],
+      [call('old'), user('next request'), result],
+      [createAssistantMessage({
+        source: { provider, model: 'test' },
+        content: [...call('old').content, ...call('new').content],
+      }), result],
+      [call('old'), { ...result, source: { ...result.source, callId: ToolCallId('other') } }],
+    ]) {
+      await expect(prepareCodexHistory([completed, ...tail], provider, resolveImageUrl))
+        .rejects.toThrow('no matching Codex dynamic-tool call')
+    }
+  })
+
+  it('does not treat unrelated tool output as a pending Codex dynamic call', async () => {
+    const state = checkpoint()
+    const completed = createAssistantMessage({
+      content: [{ type: 'text', text: 'prior answer' }],
+      source: { provider, model: 'gpt-test', replayState: state },
+    })
+    const result = createToolResultMessage({
+      callId: ToolCallId('call-unrelated'),
+      content: [{ type: 'text', text: 'side effect completed' }],
+      isError: false,
+    })
+    await expect(prepareCodexHistory([user('request'), completed, result], provider, resolveImageUrl))
+      .rejects.toThrow('no matching Codex dynamic-tool call')
   })
 
   it('imports intervening completed text and tool history', async () => {
@@ -246,10 +344,30 @@ describe('prepareCodexHistory', () => {
     ])
   })
 
-  it('fails when an older Codex response cannot identify its App Server thread', async () => {
+  it('rebuilds from visible history after an interrupted reply, even with an older checkpoint', async () => {
+    const complete = createAssistantMessage({
+      content: [{ type: 'text', text: 'done' }],
+      source: { provider, model: 'gpt-test', replayState: checkpoint() },
+    })
+    const partial = createAssistantMessage({
+      content: [{ type: 'text', text: 'partial' }],
+      source: { provider, model: 'gpt-test' },
+    })
+    for (const prefix of [[], [user('first'), complete]]) {
+      const history = [...prefix, user('work'), partial]
+      expect(await prepareCodexHistory([...history, user('next')], provider, resolveImageUrl)).toEqual({
+        injectItems: await responseItems(history, resolveImageUrl),
+        turnInput: [{ type: 'text', text: 'next', text_elements: [] }],
+      })
+    }
+    await expect(prepareCodexHistory([complete, partial], provider, resolveImageUrl))
+      .rejects.toThrow('no compatible App Server checkpoint')
+  })
+
+  it('rejects an explicitly incompatible checkpoint', async () => {
     const old = createAssistantMessage({
       content: [{ type: 'text', text: 'answer' }],
-      source: { provider, model: 'gpt-test' },
+      source: { provider, model: 'gpt-test', replayState: { ...checkpoint(), version: 2 } },
     })
     await expect(prepareCodexHistory(
       [old, user('next')],

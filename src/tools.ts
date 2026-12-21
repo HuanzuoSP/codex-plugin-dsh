@@ -9,8 +9,9 @@ export const DSH_TOOL_NAMESPACE = 'dsh'
 const CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH = 128
 const CODEX_RESERVED_TOOL_PREFIX = 'mcp__'
 
-function isCodexReservedToolName(name: string): boolean {
+function needsAlias(name: string): boolean {
   return name === 'mcp' || name.startsWith(CODEX_RESERVED_TOOL_PREFIX)
+    || name.length > CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH || /[^a-zA-Z0-9_-]/.test(name)
 }
 
 /** App Server dynamic-tool declaration assembled from one DSH request. */
@@ -60,35 +61,32 @@ export interface CodexDynamicToolContinuation {
 export type CodexToolImageUrlResolver = (attachment: ImageAttachmentRef) => Promise<string>
 
 /**
- * Give MCP tools a Codex-safe name while retaining their original DSH identity.
+ * Give DSH tools Codex-safe identifiers while retaining their original identity.
  * Codex reserves `mcp` and `mcp__*` for its own MCP tool namespace.
  * @param toolNames - Exact DSH tool names for the current provider request.
  * @returns Map from Codex-visible names back to DSH-registered names.
  */
 export function codexDynamicToolNameMap(toolNames: Iterable<string>): ReadonlyMap<string, string> {
-  const names = [...toolNames]
+  const names = new Set(toolNames)
   const mapped = new Map<string, string>()
-  const used = new Set(names.filter(name => !isCodexReservedToolName(name)))
-
   for (const name of names) {
-    if (!isCodexReservedToolName(name)) {
-      mapped.set(name, name)
-      continue
-    }
-
-    const base = `dsh_${name}`
+    if (!name.trim()) throw new Error('codex-plugin-dsh: empty DSH tool name')
+    if (!needsAlias(name)) mapped.set(name, name)
+  }
+  for (const name of [...names].filter(needsAlias).sort()) {
+    const safe = name.replace(/[^a-zA-Z0-9_-]/g, '_')
+    const base = `dsh_${safe}`
     let candidate = base
-    if (candidate.length > CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH || used.has(candidate)) {
+    if (safe !== name || candidate.length > CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH || mapped.has(candidate)) {
       const suffix = createHash('sha256').update(name).digest('hex').slice(0, 12)
       candidate = `${base.slice(0, CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH - suffix.length - 2)}__${suffix}`
     }
     let collision = 0
-    while (used.has(candidate)) {
+    while (mapped.has(candidate)) {
       collision += 1
       const suffix = createHash('sha256').update(`${name}:${collision}`).digest('hex').slice(0, 12)
       candidate = `${base.slice(0, CODEX_DYNAMIC_TOOL_NAME_MAX_LENGTH - suffix.length - 2)}__${suffix}`
     }
-    used.add(candidate)
     mapped.set(candidate, name)
   }
 
@@ -117,6 +115,9 @@ export function codexDynamicToolsWithNames(
   names: ReadonlyMap<string, string> = codexDynamicToolNameMap(tools?.map(tool => tool.name) ?? []),
 ): readonly CodexDynamicToolNamespace[] {
   if (tools === undefined || tools.length === 0) return []
+  if (new Set(tools.map(tool => tool.name)).size !== tools.length) {
+    throw new Error('codex-plugin-dsh: duplicate DSH tool name')
+  }
   const dshNames = new Map([...names].map(([codexName, dshName]) => [dshName, codexName]))
   return [{
     type: 'namespace',
@@ -131,6 +132,22 @@ export function codexDynamicToolsWithNames(
   }]
 }
 
+// Match serde_json's compact representation after Value::sort_all_objects().
+// Write keys directly because JSON.stringify reorders integer-like object keys.
+function catalogJson(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(catalogJson).join(',') + ']'
+  if (value !== null && typeof value === 'object') {
+    const entries = Object.entries(value).sort(([a], [b]) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+    return '{' + entries.map(([key, item]) => JSON.stringify(key) + ':' + catalogJson(item)).join(',') + '}'
+  }
+  // serde_json parses integers outside i64/u64 as doubles and switches to
+  // exponential notation below 1e-5 for nonzero fractions.
+  if (typeof value === 'number' && (
+    (value !== 0 && Math.abs(value) < 1e-5) || value >= 2 ** 64 || value <= -(2 ** 63)
+  )) return value.toExponential()
+  return JSON.stringify(value)
+}
+
 /**
  * Fingerprint the model-visible DSH tool catalog retained by an App Server thread.
  * @param tools - Exact DSH tool schemas for the provider request.
@@ -140,7 +157,12 @@ export function codexToolSignature(
   tools: readonly ToolSchema[] | undefined,
   names?: ReadonlyMap<string, string>,
 ): string {
-  return createHash('sha256').update(JSON.stringify(codexDynamicToolsWithNames(tools, names))).digest('hex')
+  const catalog = codexDynamicToolsWithNames(tools, names).map(namespace => ({
+    ...namespace,
+    tools: namespace.tools.map(tool => ({ ...tool, outputSchema: null })),
+  }))
+  // Apply the same JSON transport conversions as thread/start before sorting.
+  return createHash('sha256').update(catalogJson(JSON.parse(JSON.stringify(catalog)))).digest('hex')
 }
 
 /** Replace DSH tool identifiers in provider instructions with their Codex-safe aliases. */
@@ -149,11 +171,16 @@ export function codexToolInstructions(
   names: ReadonlyMap<string, string>,
 ): string | undefined {
   if (instructions === undefined) return undefined
-  let result = instructions
+  const aliases = new Map<string, string>()
   for (const [codexName, dshName] of names) {
-    if (codexName !== dshName) result = result.replaceAll(dshName, codexName)
+    if (codexName !== dshName) aliases.set(dshName, codexName)
   }
-  return result
+  if (!aliases.size) return instructions
+  const alternatives = [...aliases.keys()]
+    .sort((a, b) => b.length - a.length)
+    .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+  const pattern = new RegExp(`(?<![a-zA-Z0-9_-])(?:${alternatives.join('|')})(?![a-zA-Z0-9_-])`, 'g')
+  return instructions.replace(pattern, name => aliases.get(name) ?? name)
 }
 
 /**

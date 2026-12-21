@@ -1,5 +1,6 @@
 /** Codex App Server implementation of the DeepSeek Harness LLM adapter API. */
 
+import { channel } from 'node:diagnostics_channel'
 import { extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -14,6 +15,7 @@ import {
   type LlmProviderInfo,
   type LlmResolvedModelInfo,
   type ModelModality,
+  type PreparedAdapterCall,
   type StreamChunk,
   type TokenUsage,
 } from '@deepseek-ai/dsh-llm'
@@ -24,7 +26,7 @@ import {
   type AppServerNotification,
 } from './app-server.ts'
 import { prepareCodexHistory, type CodexReplayState } from './history.ts'
-import { attachmentDataUrl, generatedImageBlock } from './images.ts'
+import { attachmentDataUrl } from './images.ts'
 import {
   codexDynamicToolCall,
   codexDynamicToolResult,
@@ -36,7 +38,7 @@ import {
   type CodexToolImageUrlResolver,
 } from './tools.ts'
 import { object, string, thrown } from './validation.ts'
-import { formatAccountUsage } from './usage.ts'
+import { formatAccountUsage, usageFrom } from './usage.ts'
 
 /** Provider route registered in the existing DSH model catalog. */
 export const CODEX_APP_SERVER_PROVIDER = 'codex-app-server'
@@ -47,10 +49,21 @@ export const CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS = [
   'Use only tools in the dsh dynamic-tool namespace for shell, files, web, code changes, and other actions represented in the DSH tool catalog.',
   'Do not use built-in shell, apply_patch, web search, MCP, app, plugin, multi-agent, or view-image tools.',
   'The dsh skill tool loads only names listed in the DSH <available_skills> catalog included in the conversation; never use it to load Codex host skills or capabilities.',
-  'For image creation or editing, use Codex host imagegen and native image generation directly; never call the dsh skill tool with the name imagegen.',
+  'Use only authorized DSH tools for images. Report unavailable capabilities without using native fallbacks.',
 ].join(' ')
 
+function requireToolPolicy(result: Record<string, unknown>, signature: string): void {
+  const policy = recordValue(result.toolSourcePolicy)
+  if (policy.mode !== 'dynamicOnly' || policy.version !== 1 || policy.catalogSignature !== signature) {
+    throw new Error('codex-plugin-dsh: App Server did not confirm DSH-only tool policy v1 and matching catalog')
+  }
+}
+
 const WINDOWS_EXECUTABLE_ENV = 'DSH_CODEX_APP_SERVER_EXECUTABLE'
+
+function systemSignature(system: string | undefined, model: string): string {
+  return JSON.stringify([system ?? '', model])
+}
 
 function requestToolNames(options: Pick<GenerateOptions, 'messages' | 'tools'>): ReadonlyMap<string, string> {
   const names = new Set((options.tools ?? []).map(tool => tool.name))
@@ -81,8 +94,10 @@ export interface AdapterConfig {
 
 interface CatalogModel {
   readonly id: string
+  readonly slug: string
   readonly name: string
   readonly description?: string
+  readonly contextWindow?: number
   readonly defaultReasoningEffort?: string
   readonly supportedReasoningEfforts: readonly {
     readonly id: string
@@ -96,7 +111,6 @@ interface ActiveBlock {
   type: 'text' | 'reasoning'
   phase: 'commentary' | 'final_answer' | null
   text: string
-  ended: boolean
 }
 
 interface PendingDynamicToolCall {
@@ -161,10 +175,18 @@ class ActiveTurnQueue {
   }
 }
 
+// Opt-in metadata only. Never publish prompts, tool arguments, schemas or outputs.
+const toolDiagnostics = channel('codex-plugin-dsh.tool-turn')
+
 interface ActiveCodexTurn {
+  readonly seenCalls: Set<string>
+  readonly resumed: boolean
+  calls: number
+  failures: number
   readonly sessionId: string
   readonly model: string
-  readonly toolSignature: string
+  readonly dshToolSignature: string
+  readonly systemSignature: string
   readonly connection: CodexAppServerConnection
   readonly events: ActiveTurnQueue
   readonly controller: AbortController
@@ -175,7 +197,7 @@ interface ActiveCodexTurn {
   readonly resolveImageUrl: CodexToolImageUrlResolver
   readonly onAbort: () => void
   readonly blocks: Map<string, ActiveBlock>
-  readonly completedImages: Set<string>
+  readonly completedMessages: Set<string>
   nextBlockIndex: number
   finalOutput: boolean
   usage?: TokenUsage
@@ -270,44 +292,43 @@ function auditLabel(value: string): string {
   return value.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160)
 }
 
+function failureCode(info: unknown): ConstructorParameters<typeof LlmError>[1] {
+  switch (info) {
+    case 'unauthorized': return 'AUTH'
+    case 'modelNotFound': return 'UNKNOWN_MODEL'
+    case 'badRequest': return 'INVALID_REQUEST'
+    case 'rateLimitExceeded': return 'RATE_LIMIT'
+    case 'contextWindowExceeded': return 'CONTEXT_WINDOW_EXCEEDED'
+    case 'sessionBudgetExceeded':
+    case 'usageLimitExceeded':
+    case 'apiKeySpendLimitExceeded':
+    case 'projectSpendLimitExceeded':
+    case 'organizationSpendLimitExceeded':
+    case 'gatewaySpendLimitExceeded': return 'QUOTA'
+    case 'cyberPolicy':
+    case 'bioPolicy':
+    case 'misalignmentPolicyViolation':
+    case 'contentPolicyViolation': return 'CONTENT_REFUSED'
+  }
+  // Rust enum variants carrying an HTTP status serialize as tagged objects.
+  const details = recordValue(info)
+  if ('responseStreamDisconnected' in details) return 'STREAM_CLOSED'
+  if ('httpConnectionFailed' in details || 'responseStreamConnectionFailed' in details) return 'TRANSPORT'
+  return 'SERVER'
+}
+
 function providerFailure(value: unknown, prefix = ''): LlmError {
   const error = recordValue(value)
   const message = messageText(value) || 'Unknown App Server error'
-  const refused = error.codexErrorInfo === 'contentPolicyViolation'
-    || error.code === 'content_policy_violation'
+  const refused = error.code === 'content_policy_violation'
     || /this content was flagged for possible cybersecurity risk/i.test(message)
-  return new LlmError(prefix + message, refused ? 'CONTENT_REFUSED' : 'SERVER')
+  return new LlmError(prefix + message, refused ? 'CONTENT_REFUSED' : failureCode(error.codexErrorInfo))
 }
 
 function turnFailure(turn: Record<string, unknown>): Error {
   const error = turn.error
   const status = `Codex App Server turn ended with status ${String(turn.status)}`
   return error == null ? new LlmError(status, 'SERVER') : providerFailure(error, status + ': ')
-}
-
-function contextWindowExceeded(turn: Record<string, unknown>): boolean {
-  if (turn.status !== 'failed' || turn.error === null || typeof turn.error !== 'object' || Array.isArray(turn.error)) return false
-  return (turn.error as Record<string, unknown>).codexErrorInfo === 'contextWindowExceeded'
-}
-
-function usageFrom(value: unknown): TokenUsage {
-  const tokenUsage = object(value, 'token usage')
-  const last = object(tokenUsage.last, 'last-turn token usage')
-  const integer = (field: string): number => {
-    const count = last[field]
-    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
-      throw new Error(`codex-plugin-dsh: App Server returned invalid ${field}`)
-    }
-    return count
-  }
-  const input = integer('inputTokens')
-  const cached = integer('cachedInputTokens')
-  return {
-    inputTokens: Math.max(0, input - cached),
-    outputTokens: integer('outputTokens'),
-    cacheReadTokens: cached,
-    reasoningTokens: integer('reasoningOutputTokens'),
-  }
 }
 
 function availableDecisions(params: Record<string, unknown>): ReadonlySet<string> | undefined {
@@ -327,11 +348,14 @@ function catalogModel(value: unknown): CatalogModel | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const raw = value as Record<string, unknown>
   if (typeof raw.id !== 'string' || raw.id.length === 0 || raw.hidden === true) return undefined
+  const effortIds = new Set<string>()
   const efforts = Array.isArray(raw.supportedReasoningEfforts)
     ? raw.supportedReasoningEfforts.flatMap((item) => {
         if (item === null || typeof item !== 'object' || Array.isArray(item)) return []
         const effort = item as Record<string, unknown>
         if (typeof effort.reasoningEffort !== 'string' || effort.reasoningEffort.length === 0) return []
+        if (effortIds.has(effort.reasoningEffort)) return []
+        effortIds.add(effort.reasoningEffort)
         return [{
           id: effort.reasoningEffort,
           ...typeof effort.description === 'string' && effort.description.length > 0
@@ -340,14 +364,19 @@ function catalogModel(value: unknown): CatalogModel | undefined {
         }]
       })
     : []
-  const inputModalities = Array.isArray(raw.inputModalities)
-    ? raw.inputModalities.filter((item): item is ModelModality => item === 'text' || item === 'image')
-    : ['text'] as const
+  // Codex default_input_modalities applies only when the field is absent.
+  const inputModalities: readonly ModelModality[] = Array.isArray(raw.inputModalities)
+    ? [...new Set(raw.inputModalities.filter((item): item is ModelModality => item === 'text' || item === 'image'))]
+    : raw.inputModalities === undefined ? ['text', 'image'] : ['text']
   return {
     id: raw.id,
+    slug: typeof raw.model === 'string' && raw.model.trim().length > 0 ? raw.model : raw.id,
     name: typeof raw.displayName === 'string' && raw.displayName.length > 0 ? raw.displayName : raw.id,
     ...typeof raw.description === 'string' && raw.description.length > 0 ? { description: raw.description } : {},
-    ...typeof raw.defaultReasoningEffort === 'string' && raw.defaultReasoningEffort.length > 0
+    ...typeof raw.contextWindow === 'number' && Number.isSafeInteger(raw.contextWindow) && raw.contextWindow > 0
+      ? { contextWindow: raw.contextWindow }
+      : {},
+    ...typeof raw.defaultReasoningEffort === 'string' && effortIds.has(raw.defaultReasoningEffort)
       ? { defaultReasoningEffort: raw.defaultReasoningEffort }
       : {},
     supportedReasoningEfforts: efforts,
@@ -358,7 +387,11 @@ function catalogModel(value: unknown): CatalogModel | undefined {
 /** Local Codex App Server route with session-aware history, permissions, and process ownership. */
 export class CodexAppServerAdapter extends LlmAdapter {
   private cachedModels: { readonly expiresAt: number; readonly models: readonly CatalogModel[] } | undefined
-  private pendingModels: Promise<readonly CatalogModel[]> | undefined
+  private pendingModels: {
+    readonly controller: AbortController
+    readonly result: Promise<readonly CatalogModel[]>
+    subscribers: number
+  } | undefined
   private readonly lifetime = new AbortController()
   private readonly starting = new Map<string, AbortController>()
   private readonly connections = new Set<CodexAppServerConnection>()
@@ -381,6 +414,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       id: model.id,
       name: model.name,
       ...model.description === undefined ? {} : { description: model.description },
+      ...model.contextWindow === undefined ? {} : { context: { contextWindow: model.contextWindow } },
       inputModalities: model.inputModalities,
     }))
   }
@@ -390,13 +424,26 @@ export class CodexAppServerAdapter extends LlmAdapter {
     modelId: string,
     signal?: AbortSignal,
   ): Promise<LlmResolvedModelInfo> {
+    return (await this.prepareCall(provider, modelId, signal)).model
+  }
+
+  override async prepareCall(provider: string, modelId: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
     const model = (await this.models(signal)).find(candidate => candidate.id === modelId)
+    // Pin the wire slug and capabilities to the same catalog snapshot.
+    return {
+      model: this.modelInfo(provider, modelId, model),
+      stream: options => this.streamResolved({ ...options, model: model?.slug ?? modelId }),
+    }
+  }
+
+  private modelInfo(provider: string, modelId: string, model: CatalogModel | undefined): LlmResolvedModelInfo {
     if (model === undefined) return { provider, id: modelId, name: modelId, inputModalities: ['text'] }
     return {
       provider,
       id: model.id,
       name: model.name,
       ...model.description === undefined ? {} : { description: model.description },
+      ...model.contextWindow === undefined ? {} : { context: { contextWindow: model.contextWindow } },
       inputModalities: model.inputModalities,
       ...model.supportedReasoningEfforts.length === 0
         ? {}
@@ -417,7 +464,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
 
   /** Read the account's current Codex limits through the official App Server API. */
   async readUsage(signal: AbortSignal): Promise<string> {
-    const operationSignal = combinedSignal(signal, this.config.catalogTimeoutMs)
+    const operationSignal = AbortSignal.any([this.lifetime.signal, combinedSignal(signal, this.config.catalogTimeoutMs)])
     const connection = await this.openConnection(process.cwd(), operationSignal, (method) =>
       Promise.reject(new Error(`codex-plugin-dsh: unexpected App Server request during usage read: ${method}`)))
     try {
@@ -436,7 +483,12 @@ export class CodexAppServerAdapter extends LlmAdapter {
     }
   }
 
-  override async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+  override stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    const model = this.cachedModels?.models.find(candidate => candidate.id === options.model)
+    return this.streamResolved(model ? { ...options, model: model.slug } : options)
+  }
+
+  private async * streamResolved(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.provider !== CODEX_APP_SERVER_PROVIDER) {
       throw new Error(`codex-plugin-dsh: unexpected provider ${JSON.stringify(options.provider)}`)
     }
@@ -460,7 +512,6 @@ export class CodexAppServerAdapter extends LlmAdapter {
       throw new Error('codex-plugin-dsh: the selected DSH session has no working directory')
     }
     const sessionId = String(options.sessionId)
-    const requestedToolSignature = codexToolSignature(options.tools, requestToolNames(options))
     let active = this.activeTurns.get(sessionId)
     if (active === undefined) {
       const agent = this.ctx.agents.get(options.sessionId)
@@ -469,7 +520,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
       const controller = new AbortController()
       this.starting.set(sessionId, controller)
       try {
-        active = await this.startTurn(options, sessionId, cwd, agent, controller)
+        const canonicalMessages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+        const persistedMessages = canonicalMessages.filter(message => message.role !== 'system' && message.role !== 'developer')
+        const sessionMessages = persistedMessages.length > 0 ? persistedMessages : options.messages
+        active = await this.startTurn(options, sessionId, cwd, agent, controller, sessionMessages)
       } finally {
         this.starting.delete(sessionId)
       }
@@ -477,8 +531,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (active.model !== options.model) {
         throw new Error('codex-plugin-dsh: the model changed while an App Server dynamic tool call was pending')
       }
-      if (active.toolSignature !== requestedToolSignature) {
+      // Continuations can omit the history that originally disambiguated aliases.
+      // Compare original DSH declarations and keep the registered wire mapping.
+      if (active.dshToolSignature !== codexToolSignature(options.tools, new Map())) {
         throw new Error('codex-plugin-dsh: the DSH tool catalog changed while an App Server dynamic tool call was pending')
+      }
+      if (active.systemSignature !== systemSignature(options.system, options.model)) {
+        throw new Error('codex-plugin-dsh: system instructions or model changed while an App Server dynamic tool call was pending')
       }
       options.signal?.throwIfAborted()
       const pending = active.awaiting
@@ -499,9 +558,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
       }
       active.signal.throwIfAborted()
       options.signal?.throwIfAborted()
+      if (!continuation.response.success) active.failures++
       pending.response.resolve(continuation.response)
       delete active.awaiting
-      active.blocks.clear()
       active.nextBlockIndex = 0
       active.finalOutput = false
     }
@@ -521,24 +580,33 @@ export class CodexAppServerAdapter extends LlmAdapter {
             event.response.reject(error)
             throw error
           }
+          if (active.seenCalls.has(call.callId)) {
+            const error = new Error('codex-plugin-dsh: refusing duplicate dynamic tool call ID')
+            event.response.reject(error)
+            throw error
+          }
+          active.seenCalls.add(call.callId)
+          active.calls++
           active.awaiting = event
-          if ([...active.blocks.values()].some(block => !block.ended)) {
+          if (active.blocks.size > 0) {
             throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message')
           }
-          const argumentsText = JSON.stringify(call.arguments)
-          if (argumentsText === undefined) {
-            throw new Error(`codex-plugin-dsh: App Server returned invalid arguments for DSH tool ${JSON.stringify(call.tool)}`)
+          if (call.arguments === null || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
+            throw new LlmError(`Codex tool ${JSON.stringify(call.tool)} requires a JSON object`, 'INVALID_TOOL_ARGUMENTS')
           }
+          const argumentsText = JSON.stringify(call.arguments)
           const index = active.nextBlockIndex++
           const id = ToolCallId(call.callId)
           yield { type: 'block-start', index, blockType: 'tool-call' }
           yield { type: 'tool-call-delta', index, id, name: call.tool, argumentsDelta: argumentsText }
           yield { type: 'block-end', index, block: { type: 'tool-call', id, name: call.tool, arguments: argumentsText } }
-          active.blocks.clear()
           active.nextBlockIndex = 0
           active.finalOutput = false
           keepAlive = true
-          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+          // DSH persists this step before dispatch, including on the first turn.
+          yield { type: 'finish', reason: { kind: 'tool-calls' }, replayState: {
+            response: { ...active.replayState, pendingCallId: call.callId },
+          } }
           return
         }
         const { method, params } = event.notification
@@ -551,28 +619,32 @@ export class CodexAppServerAdapter extends LlmAdapter {
           const item = object(params.item, 'started item')
           if (item.type !== 'agentMessage') continue
           const itemId = string(item.id, 'agent message item id')
-          if (active.blocks.has(itemId)) continue
+          if (active.blocks.has(itemId) || active.completedMessages.has(itemId)) continue
           const phase = phaseOf(item.phase)
           const block: ActiveBlock = {
             index: active.nextBlockIndex++,
             type: blockType(phase),
             phase,
-            text: '',
-            ended: false,
+            text: typeof item.text === 'string' ? item.text : '',
           }
           active.blocks.set(itemId, block)
           yield { type: 'block-start', index: block.index, blockType: block.type }
+          // Codex may seed item/started with visible text before the first delta.
+          if (block.text.length > 0) {
+            if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: block.text }
+            else yield { type: 'text-delta', index: block.index, text: block.text }
+          }
           continue
         }
         if (method === 'item/agentMessage/delta') {
           const itemId = string(params.itemId, 'agent message delta item id')
+          if (active.completedMessages.has(itemId)) continue
           let block = active.blocks.get(itemId)
           if (block === undefined) {
-            block = { index: active.nextBlockIndex++, type: 'text', phase: null, text: '', ended: false }
+            block = { index: active.nextBlockIndex++, type: 'text', phase: null, text: '' }
             active.blocks.set(itemId, block)
             yield { type: 'block-start', index: block.index, blockType: block.type }
           }
-          if (block.ended) throw new Error('codex-plugin-dsh: App Server emitted a delta after item/completed')
           const delta = typeof params.delta === 'string' ? params.delta : ''
           block.text += delta
           if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: delta }
@@ -582,23 +654,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
         if (method === 'item/completed') {
           const item = object(params.item, 'completed item')
           if (item.type === 'imageGeneration') {
-            const itemId = string(item.id, 'image generation item id')
-            if (active.completedImages.has(itemId)) continue
-            active.completedImages.add(itemId)
-            const image = await generatedImageBlock(this.ctx.attachments, item)
-            if (image === undefined) continue
-            const index = active.nextBlockIndex++
-            yield { type: 'block-start', index, blockType: 'image' }
-            yield { type: 'block-end', index, block: image }
-            active.finalOutput = true
-            continue
+            throw new Error('codex-plugin-dsh: native image generation violates DSH-only tool policy')
           }
           if (item.type !== 'agentMessage') continue
           const itemId = string(item.id, 'completed agent message item id')
+          if (active.completedMessages.has(itemId)) continue
           const phase = phaseOf(item.phase)
           let block = active.blocks.get(itemId)
           if (block === undefined) {
-            block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '', ended: false }
+            block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '' }
             active.blocks.set(itemId, block)
             yield { type: 'block-start', index: block.index, blockType: block.type }
           }
@@ -612,7 +676,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
             else yield { type: 'text-delta', index: block.index, text: tail }
             block.text = completedText
           }
-          block.ended = true
+          active.blocks.delete(itemId)
+          active.completedMessages.add(itemId)
           if (block.type === 'reasoning') {
             yield { type: 'block-end', index: block.index, block: { type: 'reasoning', text: block.text } }
           } else {
@@ -626,21 +691,28 @@ export class CodexAppServerAdapter extends LlmAdapter {
           continue
         }
         if (method === 'error' && params.willRetry !== true) {
+          if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
           throw providerFailure(params.error)
         }
         if (method !== 'turn/completed') continue
         const completedTurn = object(params.turn, 'turn/completed turn')
-        if (contextWindowExceeded(completedTurn)) {
+        if (completedTurn.status !== 'completed') {
           if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
-          yield { type: 'finish', reason: { kind: 'max-tokens' }, replayState: { response: active.replayState } }
-          return
+          throw turnFailure(completedTurn)
         }
-        if (completedTurn.status !== 'completed') throw turnFailure(completedTurn)
-        if ([...active.blocks.values()].some(block => !block.ended)) {
+        if (active.blocks.size > 0) {
           throw new Error('codex-plugin-dsh: App Server completed with an open agent message')
         }
         if (!active.finalOutput) throw new Error('codex-plugin-dsh: App Server completed without a final answer or image')
         if (active.usage !== undefined) yield { type: 'usage', usage: active.usage }
+        if (toolDiagnostics.hasSubscribers) {
+          const count = options.tools?.length ?? 0
+          toolDiagnostics.publish({
+            threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
+            catalog: active.replayState.toolSignature, count, calls: active.calls, failures: active.failures,
+            outcome: active.failures ? 'tool-error' : active.calls ? 'called' : count ? 'no-call' : 'empty-catalog',
+          })
+        }
         yield { type: 'finish', reason: { kind: 'stop' }, replayState: { response: active.replayState } }
         return
       }
@@ -655,6 +727,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     cwd: string,
     agent: Agent,
     controller: AbortController,
+    sessionMessages: GenerateOptions['messages'],
   ): Promise<ActiveCodexTurn> {
     const signal = AbortSignal.any([
       combinedSignal(options.signal, this.config.turnTimeoutMs),
@@ -671,19 +744,40 @@ export class CodexAppServerAdapter extends LlmAdapter {
       imageUrls.set(key, pending)
       return pending
     }
-    const names = requestToolNames(options)
+    const names = requestToolNames({ ...options, messages: sessionMessages })
     const historyToolNames = dshToCodexToolNames(names)
     let history = await prepareCodexHistory(
-      options.messages,
+      sessionMessages,
       CODEX_APP_SERVER_PROVIDER,
       resolveImageUrl,
       false,
       historyToolNames,
     )
+    const requestedSystemSignature = systemSignature(options.system, options.model)
     const toolSignature = codexToolSignature(options.tools, names)
-    if (history.checkpoint !== undefined && history.checkpoint.toolSignature !== toolSignature) {
+    const checkpoint = history.checkpoint
+    if (checkpoint !== undefined && history.toolOutput !== undefined) {
+      // A pending result belongs to the existing thread. Never redirect it to a new one.
+      if (checkpoint.sessionId !== sessionId) {
+        throw new Error('codex-plugin-dsh: cannot recover a tool result from another DSH session')
+      }
+      if (checkpoint.systemSignature !== requestedSystemSignature) {
+        throw new Error('codex-plugin-dsh: system instructions or model changed during tool result recovery')
+      }
+      if (checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature !== toolSignature) {
+        throw new Error('codex-plugin-dsh: tool catalog changed during tool result recovery')
+      }
+    } else if (checkpoint !== undefined && (
+      checkpoint.sessionId !== sessionId
+      || checkpoint.systemSignature !== requestedSystemSignature
+      || checkpoint.toolPolicyVersion !== 1
+      || checkpoint.toolSignature !== toolSignature
+      || history.injectItems.length > 0
+    )) {
+      // Only thread/start accepts dynamicTools. Rebuild from the DSH surface
+      // when the persisted thread cannot represent this request exactly.
       history = await prepareCodexHistory(
-        options.messages,
+        sessionMessages,
         CODEX_APP_SERVER_PROVIDER,
         resolveImageUrl,
         true,
@@ -713,24 +807,32 @@ export class CodexAppServerAdapter extends LlmAdapter {
         observer,
       )
       await connection.initialize(signal)
-      const isolationConfig = await this.isolationConfig(connection, signal)
-      const dynamicTools = history.checkpoint?.toolSignature === toolSignature
-        ? undefined
-        : codexDynamicToolsWithNames(options.tools, names)
-      const threadResult = history.checkpoint === undefined
-        ? await connection.request(
-            'thread/start',
-            this.threadParams(options, cwd, isolationConfig, dynamicTools ?? [], names),
-            signal,
-          )
-        : await connection.request('thread/fork', {
-          ...this.threadParams(options, cwd, isolationConfig, undefined, names),
-          threadId: history.checkpoint.threadId,
-          lastTurnId: history.checkpoint.turnId,
-        }, signal)
-      const thread = object(threadResult.thread, 'thread result')
-      threadId = string(thread.id, 'thread id')
-      if (history.injectItems.length > 0) {
+      // A new App Server process needs the same policy even when it restores tools from disk.
+      const threadConfig = {
+        ...this.threadParams(options, cwd, await this.isolationConfig(connection, signal), names),
+        toolSourcePolicy: { mode: 'dynamicOnly', version: 1, catalogSignature: toolSignature },
+      }
+      if (history.checkpoint === undefined) {
+        const threadResult = await connection.request(
+          'thread/start',
+          { ...threadConfig, ephemeral: false, dynamicTools: codexDynamicToolsWithNames(options.tools, names) },
+          signal,
+        )
+        requireToolPolicy(threadResult, toolSignature)
+        const thread = object(threadResult.thread, 'thread result')
+        threadId = string(thread.id, 'thread id')
+      } else {
+        threadId = history.checkpoint.threadId
+        // Every operation owns a fresh App Server subprocess. A checkpointed
+        // thread is on disk, but it is not in this process's ThreadManager
+        // until thread/resume hydrates it.
+        const resumed = await connection.request('thread/resume', { ...threadConfig, threadId, excludeTurns: true }, signal)
+        requireToolPolicy(resumed, toolSignature)
+        if (object(resumed.thread, 'resumed thread').id !== threadId) {
+          throw new Error('codex-plugin-dsh: App Server returned a different thread ID on resume')
+        }
+      }
+      if (history.checkpoint === undefined && history.injectItems.length > 0) {
         await connection.request('thread/inject_items', {
           threadId,
           items: history.injectItems,
@@ -739,6 +841,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       const turnResult = await connection.request('turn/start', {
         threadId,
         input: history.turnInput,
+        ...history.toolOutput === undefined ? {} : { toolOutput: history.toolOutput },
         model: options.model,
         ...options.reasoningEffort === undefined ? {} : { effort: options.reasoningEffort },
       }, signal)
@@ -746,9 +849,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
       turnId = string(turn.id, 'turn id')
       let active!: ActiveCodexTurn
       active = {
+        seenCalls: new Set(sessionMessages.flatMap(message => message.role === 'assistant'
+          ? message.content.flatMap(block => block.type === 'tool-call' ? [String(block.id)] : []) : [])),
+        resumed: history.checkpoint !== undefined,
+        calls: 0,
+        failures: 0,
         sessionId,
         model: options.model,
-        toolSignature,
+        dshToolSignature: codexToolSignature(options.tools, new Map()),
+        systemSignature: requestedSystemSignature,
         connection,
         events,
         controller,
@@ -761,7 +870,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
           threadId,
           turnId,
           sessionId,
+          toolPolicyVersion: 1,
           toolSignature,
+          systemSignature: requestedSystemSignature,
         },
         resolveImageUrl,
         onAbort: () => {
@@ -769,7 +880,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
           this.closeInBackground(active)
         },
         blocks: new Map(),
-        completedImages: new Set(),
+        completedMessages: new Set(),
         nextBlockIndex: 0,
         finalOutput: false,
       }
@@ -825,20 +936,17 @@ export class CodexAppServerAdapter extends LlmAdapter {
     options: GenerateOptions,
     cwd: string,
     isolationConfig: Record<string, unknown>,
-    dynamicTools?: readonly unknown[],
-    toolNames?: ReadonlyMap<string, string>,
+    toolNames: ReadonlyMap<string, string>,
   ): Record<string, unknown> {
-    const baseInstructions = codexToolInstructions(options.system, toolNames ?? new Map())
+    const baseInstructions = codexToolInstructions(options.system, toolNames)
     return {
       cwd,
       model: options.model,
       approvalPolicy: 'on-request',
       sandbox: 'read-only',
       config: isolationConfig,
-      ephemeral: false,
       ...baseInstructions === undefined ? {} : { baseInstructions },
       developerInstructions: CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS,
-      ...dynamicTools === undefined ? {} : { dynamicTools },
     }
   }
 
@@ -859,30 +967,51 @@ export class CodexAppServerAdapter extends LlmAdapter {
     return {
       features: {
         shell_tool: false,
+        goals: false,
+        view_image: false,
         unified_exec: false,
         multi_agent: false,
         plugins: false,
       },
       agents: { enabled: false },
       web_search: 'disabled',
-      tools: { view_image: false },
+      tools: { apply_patch: false, experimental_request_user_input: { enabled: false }, update_plan: { enabled: false } },
       apps: { _default: { enabled: false }, ...disabledApps },
       mcp_servers: disabledMcpServers,
     }
   }
 
   private async models(parentSignal?: AbortSignal): Promise<readonly CatalogModel[]> {
+    parentSignal?.throwIfAborted()
+    this.lifetime.signal.throwIfAborted()
     if (this.cachedModels !== undefined && this.cachedModels.expiresAt > Date.now()) return this.cachedModels.models
-    if (this.pendingModels !== undefined) return this.pendingModels
-    const signal = combinedSignal(parentSignal, this.config.catalogTimeoutMs)
-    const pending = this.loadModels(signal)
-    this.pendingModels = pending
+    // Discovery belongs to all concurrent callers, not the first session.
+    if (this.pendingModels === undefined) {
+      const controller = new AbortController()
+      const signal = AbortSignal.any([this.lifetime.signal, combinedSignal(controller.signal, this.config.catalogTimeoutMs)])
+      const result = this.loadModels(signal).then(models => {
+        signal.throwIfAborted()
+        this.cachedModels = { expiresAt: Date.now() + this.config.modelCacheMs, models }
+        return models
+      }).finally(() => {
+        if (this.pendingModels?.controller === controller) this.pendingModels = undefined
+      })
+      this.pendingModels = { controller, result, subscribers: 0 }
+    }
+    const pending = this.pendingModels
+    pending.subscribers++
+    const cancelled = Promise.withResolvers<never>()
+    const onAbort = (): void => cancelled.reject(parentSignal?.reason)
+    parentSignal?.addEventListener('abort', onAbort, { once: true })
     try {
-      const models = await pending
-      this.cachedModels = { expiresAt: Date.now() + this.config.modelCacheMs, models }
-      return models
+      return await Promise.race([pending.result, cancelled.promise])
     } finally {
-      if (this.pendingModels === pending) this.pendingModels = undefined
+      parentSignal?.removeEventListener('abort', onAbort)
+      pending.subscribers--
+      if (pending.subscribers === 0 && this.pendingModels === pending) {
+        this.pendingModels = undefined
+        pending.controller.abort()
+      }
     }
   }
 
@@ -895,7 +1024,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (accountResult.requiresOpenaiAuth === true && accountResult.account == null) {
         throw new LlmError('Codex login is required; run `codex login` on the DSH host', 'AUTH')
       }
-      const models: CatalogModel[] = []
+      const models = new Map<string, CatalogModel>()
+      const seenCursors = new Set<string>()
       let cursor: string | null = null
       do {
         const result = await connection.request('model/list', {
@@ -904,14 +1034,21 @@ export class CodexAppServerAdapter extends LlmAdapter {
           limit: this.config.modelPageSize,
         }, signal)
         if (!Array.isArray(result.data)) throw new Error('codex-plugin-dsh: App Server returned invalid model list')
-        models.push(...result.data.flatMap(value => {
+        for (const value of result.data) {
           const parsed = catalogModel(value)
-          return parsed === undefined ? [] : [parsed]
-        }))
-        cursor = typeof result.nextCursor === 'string' ? result.nextCursor : null
+          if (parsed !== undefined && !models.has(parsed.id)) models.set(parsed.id, parsed)
+        }
+        if (result.nextCursor != null && typeof result.nextCursor !== 'string') {
+          throw new Error('codex-plugin-dsh: App Server returned an invalid model cursor')
+        }
+        cursor = result.nextCursor ?? null
+        if (cursor !== null) {
+          if (seenCursors.has(cursor)) throw new Error('codex-plugin-dsh: App Server repeated a model cursor')
+          seenCursors.add(cursor)
+        }
       } while (cursor !== null)
-      if (models.length === 0) throw new Error('codex-plugin-dsh: App Server returned no available models')
-      return models
+      if (models.size === 0) throw new Error('codex-plugin-dsh: App Server returned no available models')
+      return [...models.values()]
     } finally {
       await connection.close()
     }
@@ -989,6 +1126,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     if (
       request.mode !== 'form'
       || meta[MCP_APPROVAL_KIND_KEY] !== MCP_APPROVAL_KIND
+      || meta.codex_requires_user_input === true
       || Object.keys(schemaProperties).length !== 0
       || typeof meta.tool_name !== 'string'
     ) {

@@ -7,7 +7,7 @@ describe('Codex App Server developer instructions', () => {
       'The dsh skill tool loads only names listed in the DSH <available_skills> catalog',
     )
     expect(CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS).toContain(
-      'never call the dsh skill tool with the name imagegen',
+      'Use only authorized DSH tools for images',
     )
   })
 })

@@ -52,7 +52,7 @@ export interface CodexDynamicToolContinuation {
 /** Resolve one durable DSH image reference to an App Server-safe inline URL. */
 export type CodexToolImageUrlResolver = (attachment: ImageAttachmentRef) => Promise<string>;
 /**
- * Give MCP tools a Codex-safe name while retaining their original DSH identity.
+ * Give DSH tools Codex-safe identifiers while retaining their original identity.
  * Codex reserves `mcp` and `mcp__*` for its own MCP tool namespace.
  * @param toolNames - Exact DSH tool names for the current provider request.
  * @returns Map from Codex-visible names back to DSH-registered names.

@@ -8,7 +8,10 @@ export interface CodexReplayState {
     readonly threadId: string;
     readonly turnId: string;
     readonly sessionId: string;
+    readonly systemSignature?: string;
     /** DSH tool catalog persisted by the App Server thread, absent on older plugin checkpoints. */
+    readonly toolPolicyVersion?: 1;
+    readonly pendingCallId?: string;
     readonly toolSignature?: string;
 }
 /** App Server text input for the current turn. */
@@ -29,6 +32,13 @@ export interface PreparedCodexHistory {
     readonly checkpoint?: CodexReplayState;
     readonly injectItems: readonly Record<string, unknown>[];
     readonly turnInput: readonly (CodexTextInput | CodexImageInput)[];
+    /** Tool output recovered from the durable DSH transcript after an App Server restart. */
+    readonly toolOutput?: {
+        readonly namespace: 'dsh';
+        readonly name: string;
+        readonly output: string | Record<string, unknown>[];
+        readonly retain: true;
+    };
 }
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
 export declare function responseItems(messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, codexToolNames?: ReadonlyMap<string, string>): Promise<readonly Record<string, unknown>[]>;

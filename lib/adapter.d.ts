@@ -1,6 +1,6 @@
 /** Codex App Server implementation of the DeepSeek Harness LLM adapter API. */
 import type { Context } from '@deepseek-ai/cordis';
-import { LlmAdapter, type GenerateOptions, type LlmModelInfo, type LlmProviderInfo, type LlmResolvedModelInfo, type StreamChunk } from '@deepseek-ai/dsh-llm';
+import { LlmAdapter, type GenerateOptions, type LlmModelInfo, type LlmProviderInfo, type LlmResolvedModelInfo, type PreparedAdapterCall, type StreamChunk } from '@deepseek-ai/dsh-llm';
 /** Provider route registered in the existing DSH model catalog. */
 export declare const CODEX_APP_SERVER_PROVIDER = "codex-app-server";
 /** Provider instructions that separate DSH dynamic tools from Codex host capabilities. */
@@ -44,9 +44,12 @@ export declare class CodexAppServerAdapter extends LlmAdapter {
     providerInfo(provider: string): LlmProviderInfo;
     listModels(provider: string): Promise<readonly LlmModelInfo[]>;
     resolveModel(provider: string, modelId: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo>;
+    prepareCall(provider: string, modelId: string, signal?: AbortSignal): Promise<PreparedAdapterCall>;
+    private modelInfo;
     /** Read the account's current Codex limits through the official App Server API. */
     readUsage(signal: AbortSignal): Promise<string>;
     stream(options: GenerateOptions): AsyncIterable<StreamChunk>;
+    private streamResolved;
     private startTurn;
     private closeTurn;
     private finishCloseTurn;

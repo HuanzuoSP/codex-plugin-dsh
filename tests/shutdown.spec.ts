@@ -1,29 +1,35 @@
+import { channel } from 'node:diagnostics_channel'
 import { PassThrough } from 'node:stream'
 import { setImmediate as tick } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
-import { createToolResultMessage, createUserMessage, ToolCallId } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, createAssistantMessage, createToolResultMessage, createUserMessage, ToolCallId, type Message } from '@deepseek-ai/dsh-llm'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
+import { codexToolSignature } from '../src/tools.ts'
 import { CodexAppServerAdapter, CODEX_APP_SERVER_PROVIDER } from '../src/adapter.ts'
 
-function fixture(tool = 'bash') {
+function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyReply = 'ok') {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
   const write = vi.spyOn(stdin, 'write')
   const done = Promise.withResolvers<{ exitCode: number; signal: null }>()
   const terminate = vi.fn(() => done.resolve({ exitCode: 0, signal: null }))
   const sessionId = SessionId('cancel')
+  let sessionMessages: readonly Message[] = []
+  const session = { header: { cwd: process.cwd() }, deriveMessages: () => sessionMessages }
   const signal = new AbortController()
+  const modelRequests: string[] = []
   const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
+  let wireTool = tool
   const call = (id: number) => send({
     id, method: 'item/tool/call',
-    params: { threadId: 't', turnId: 'u', callId: String(id), namespace: 'dsh', tool, arguments: {} },
+    params: { threadId: 't', turnId: 'u', callId: String(id), namespace: 'dsh', tool: wireTool, arguments: {} },
   })
   const approval = vi.fn(({ signal }: { signal: AbortSignal }) =>
     new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })))
   const ctx = Object.assign(new Context(), {
     approval: { request: approval },
-    sessions: { get: () => ({ header: { cwd: process.cwd() } }) },
+    sessions: { get: () => session },
     agents: { get: () => ({}) },
     subprocess: {
       resolveExecutable: async () => 'codex.exe',
@@ -39,23 +45,49 @@ function fixture(tool = 'bash') {
   })
   stdin.on('data', chunk => {
     if (!chunk.length) return
-    const { id, method } = JSON.parse(String(chunk))
+    const { id, method, params } = JSON.parse(String(chunk))
+    if (method === 'thread/start') wireTool = params.dynamicTools[0]?.tools[0]?.name ?? tool
     if (!id || !method) return
+    if (method === 'model/list') {
+      modelRequests.push(id)
+      return
+    }
     const result = method === 'thread/start' ? { thread: { id: 't' } }
+      : method === 'thread/resume' ? { thread: { id: resumedThreadId } }
       : method === 'turn/start' ? { turn: { id: 'u' } } : {}
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const policy = { ...params.toolSourcePolicy }
+      if (policyReply === 'downgrade') policy.mode = 'default'
+      if (policyReply === 'version') policy.version = 2
+      if (policyReply === 'mismatch') policy.catalogSignature = 'wrong'
+      if (policyReply !== 'missing') Object.assign(result, { toolSourcePolicy: policy })
+    }
     send({ id, result })
-    if (method === 'turn/start') call(1)
+    if (method === 'turn/start') {
+      if (autoCall) call(1)
+      else finishReply()
+    }
   })
-  async function start(resume = false) {
+  function finishReply() {
+    send({ method: 'item/completed', params: { threadId: 't', turnId: 'u',
+      item: { type: 'agentMessage', id: 'b', phase: 'final_answer', text: 'secret reply' } } })
+    send({ method: 'turn/completed', params: { threadId: 't', turn: { id: 'u', status: 'completed' } } })
+  }
+  async function start(resume: boolean | number = false, onChunk?: (chunk: Parameters<BlockAssembler['push']>[0]) => void, finish = 'tool-calls') {
     const chunks = []
+    const messages = resume ? [createToolResultMessage({
+      callId: ToolCallId(String(resume === true ? 1 : resume)), content: [{ type: 'text', text: 'ok' }], isError: false,
+    })] : [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'test' }] })]
+    if (sessionMessages.length === 0) sessionMessages = messages
     for await (const chunk of adapter.stream({
       provider: CODEX_APP_SERVER_PROVIDER, model: 'test', sessionId, signal: signal.signal,
       system: 'test', tools: [{ name: tool, description: tool, parameters: { type: 'object', properties: {} } }],
-      messages: resume ? [createToolResultMessage({
-        callId: ToolCallId('1'), content: [{ type: 'text', text: 'ok' }], isError: false,
-      })] : [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'test' }] })],
-    })) chunks.push(chunk)
-    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
+      messages,
+    })) {
+      onChunk?.(chunk)
+      chunks.push(chunk)
+    }
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: finish } })
   }
   async function cleanup() {
     await adapter.dispose()
@@ -64,8 +96,253 @@ function fixture(tool = 'bash') {
     await tick()
     await ctx.fiber.dispose()
   }
-  return { adapter, approval, send, start, cleanup, stdin, stdout, signal, sessionId, terminate, done, call, write }
+  return {
+    adapter, approval, send, start, cleanup, stdin, stdout, signal, sessionId, finishReply,
+    terminate, done, call, write, modelRequests, subprocess: ctx.subprocess,
+    setSessionMessages: (messages: readonly Message[]) => { sessionMessages = messages },
+  }
 }
+
+it.each(['missing', 'downgrade', 'version', 'mismatch'])('rejects %s tool policy before starting a turn', async reply => {
+  const f = fixture('bash', 't', true, reply)
+  try {
+    await expect(f.start()).rejects.toThrow(/tool policy/)
+    expect(f.write.mock.calls.some(([data]) => String(data).includes('turn/start'))).toBe(false)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['empty-catalog', 'no-call', 'tool-error'])('reports %s without message content', async outcome => {
+  const f = fixture('probe', 't', outcome === 'tool-error')
+  const diagnostics = channel('codex-plugin-dsh.tool-turn')
+  const events: unknown[] = []
+  const capture = (event: unknown) => { events.push(event) }
+  diagnostics.subscribe(capture)
+  try {
+    const failed = outcome === 'tool-error'
+    if (failed) await f.start()
+    const messages = failed
+      ? [createToolResultMessage({ callId: ToolCallId('1'), content: [{ type: 'text', text: 'secret error' }], isError: true })]
+      : [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'secret input' }] })]
+    if (failed) f.finishReply()
+    const chunks = []
+    for await (const chunk of f.adapter.stream({
+      provider: CODEX_APP_SERVER_PROVIDER, model: 'test', sessionId: f.sessionId, system: 'test',
+      tools: outcome === 'empty-catalog' ? [] : [{ name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} } }],
+      messages,
+    })) chunks.push(chunk)
+    expect(events).toMatchObject([{ outcome, count: outcome === 'empty-catalog' ? 0 : 1,
+      calls: Number(failed), failures: Number(failed), threadId: 't', turnId: 'u' }])
+    expect(JSON.stringify(events)).not.toContain('secret')
+  } finally {
+    diagnostics.unsubscribe(capture)
+    await f.cleanup()
+  }
+})
+
+it('binds the Codex slug to a prepared call while retaining the DSH preset ID', async () => {
+  const f = fixture()
+  const provider = CODEX_APP_SERVER_PROVIDER
+  try {
+    const catalog = f.adapter.listModels(provider)
+    const prepared = f.adapter.prepareCall(provider, 'preset')
+    await tick()
+    f.send({ id: f.modelRequests[0], result: { data: [
+      { id: 'preset', model: 'model-slug', displayName: 'Test model', contextWindow: 12345,
+        supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'low' }, { reasoningEffort: 'ultra' }],
+        defaultReasoningEffort: 'unknown' },
+      { id: 'text-only', inputModalities: ['text', 'audio', 'text'] },
+      { id: 'hidden', hidden: true },
+    ], nextCursor: 'page2' } })
+    await tick()
+    f.send({ id: f.modelRequests[1], result: { data: [{ id: 'preset', model: 'other' }], nextCursor: null } })
+    const call = await prepared
+    expect(await catalog).toMatchObject([
+      { id: 'preset', inputModalities: ['text', 'image'] },
+      { id: 'text-only', inputModalities: ['text'] },
+    ])
+    expect(call.model).toMatchObject({ provider, id: 'preset', context: { contextWindow: 12345 } })
+    expect(call.model.reasoning).toEqual({ efforts: [{ id: 'low', name: 'low' }, { id: 'ultra', name: 'ultra' }] })
+    // A refresh after preparation must not change the target of the prepared request.
+    const refresh = fixture()
+    try {
+      f.subprocess.spawn = refresh.subprocess.spawn
+      const updated = f.adapter.listModels(provider)
+      await tick()
+      refresh.send({ id: refresh.modelRequests[0], result: {
+        data: [{ id: 'preset', model: 'replacement', displayName: 'Replacement' }], nextCursor: null,
+      } })
+      expect(await updated).toMatchObject([{ id: 'preset', name: 'Replacement' }])
+    } finally {
+      await refresh.cleanup()
+    }
+    const wire = fixture()
+    try {
+      f.subprocess.spawn = wire.subprocess.spawn
+      const step = new BlockAssembler()
+      for await (const chunk of call.stream({
+        provider, model: 'preset', sessionId: f.sessionId,
+        tools: [{ name: 'bash', description: 'bash', parameters: { type: 'object', properties: {} } }],
+        messages: [createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'hello' }] })],
+      })) step.push(chunk)
+      expect(step.finish.kind).toBe('tool-calls')
+      const frames = wire.write.mock.calls.filter(([data]) => String(data).trim()).map(([data]) => JSON.parse(String(data)))
+        .filter(frame => ['thread/start', 'turn/start'].includes(frame.method))
+      expect(frames.map(frame => frame.params.model)).toEqual(['model-slug', 'model-slug'])
+    } finally {
+      await f.adapter.dispose()
+      await wire.cleanup()
+    }
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('retains explicit image exclusion and a supported default effort', async () => {
+  const f = fixture()
+  try {
+    const exact = f.adapter.resolveModel(CODEX_APP_SERVER_PROVIDER, 'custom')
+    await tick()
+    f.send({ id: f.modelRequests[0], result: { data: [{
+      id: 'custom', inputModalities: ['text'], defaultReasoningEffort: 'custom-level',
+      supportedReasoningEfforts: [{ reasoningEffort: 'custom-level', description: 'Custom' }],
+    }] } })
+    expect(await exact).toMatchObject({
+      id: 'custom', inputModalities: ['text'],
+      reasoning: { defaultEffort: 'custom-level', efforts: [{ id: 'custom-level', description: 'Custom' }] },
+    })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each([0, 1])('cancels only catalog subscriber %i while the shared child serves the other', async index => {
+  const f = fixture()
+  const callers = [new AbortController(), new AbortController()] as const
+  const results = callers.map(caller => f.adapter.resolveModel(CODEX_APP_SERVER_PROVIDER, 'test', caller.signal)
+    .catch((error: unknown) => error))
+  try {
+    await tick()
+    expect(f.modelRequests).toHaveLength(1)
+    const reason = new Error('lookup cancelled')
+    callers[index]!.abort(reason)
+    await tick()
+    expect(await Promise.race([results[index], tick()])).toBe(reason)
+    expect(f.terminate).not.toHaveBeenCalled()
+    f.send({ id: f.modelRequests[0], result: { data: [{ id: 'test', displayName: 'Shared' }], nextCursor: null } })
+    expect(await results[1 - index]).toMatchObject({ id: 'test', name: 'Shared' })
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('terminates catalog discovery when the last subscriber cancels', async () => {
+  const f = fixture()
+  try {
+    const request = f.adapter.resolveModel(CODEX_APP_SERVER_PROVIDER, 'test', f.signal.signal)
+    await tick()
+    f.signal.abort()
+    await expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    await tick()
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['models', 'usage'])('disposes a blocked %s handshake and rejects later work', async operation => {
+  const f = fixture()
+  const writing = Promise.withResolvers<void>()
+  f.write.mockImplementation(() => { writing.resolve(); return false })
+  try {
+    const request = operation === 'models'
+      ? f.adapter.listModels(CODEX_APP_SERVER_PROVIDER)
+      : f.adapter.readUsage(f.signal.signal)
+    const rejected = expect(request).rejects.toMatchObject({ name: 'AbortError' })
+    await writing.promise
+    await f.adapter.dispose()
+    await rejected
+    expect(f.terminate).toHaveBeenCalledOnce()
+    await expect(f.adapter.listModels(CODEX_APP_SERVER_PROVIDER)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(f.write).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('does not return partial catalog data for malformed pagination', async () => {
+  const f = fixture()
+  try {
+    const result = f.adapter.listModels(CODEX_APP_SERVER_PROVIDER)
+    await tick()
+    f.send({ id: f.modelRequests[0], result: { data: [{ id: 'test' }], nextCursor: 42 } })
+    await expect(result).rejects.toThrow('invalid model cursor')
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('rejects a cyclic model cursor before requesting the same page twice', async () => {
+  const f = fixture()
+  const result = f.adapter.listModels(CODEX_APP_SERVER_PROVIDER).catch((error: unknown) => error)
+  try {
+    for (const [index, nextCursor] of ['a', 'b', 'a'].entries()) {
+      await tick()
+      expect(f.modelRequests).toHaveLength(index + 1)
+      f.send({ id: f.modelRequests[index], result: { data: [{ id: 'test' }], nextCursor } })
+    }
+    await tick()
+    expect(f.modelRequests).toHaveLength(3)
+    expect(await result).toMatchObject({ message: expect.stringContaining('cursor') })
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('streams seeded commentary and final text exactly once across a tool boundary', async () => {
+  const f = fixture()
+  const emit = (method: string, data: object) => f.send({
+    method, params: { threadId: 't', turnId: 'u', ...data },
+  })
+  const comment = { type: 'agentMessage', id: 'a', phase: 'commentary', text: 'checking' }
+  const answer = { type: 'agentMessage', id: 'b', phase: 'final_answer', text: 'Hello' }
+  try {
+    await f.start()
+    const middle = new BlockAssembler()
+    const next = f.start(true, chunk => middle.push(chunk))
+    emit('item/started', { item: comment })
+    emit('item/agentMessage/delta', { itemId: 'a', delta: ' now' })
+    emit('item/completed', { item: { ...comment, text: 'checking now' } })
+    f.call(2)
+    await next
+    expect(middle.blocks()[0]).toEqual({ type: 'reasoning', text: 'checking now' })
+    const final = new BlockAssembler()
+    const chunks: Parameters<BlockAssembler['push']>[0][] = []
+    const done = f.start(2, chunk => {
+      final.push(chunk)
+      chunks.push(chunk)
+    }, 'stop')
+    emit('item/completed', { item: { ...comment, text: 'checking now' } })
+    emit('item/started', { item: answer })
+    emit('item/started', { item: answer })
+    emit('item/agentMessage/delta', { itemId: 'b', delta: ' world' })
+    emit('item/completed', { item: { ...answer, text: 'Hello world!' } })
+    emit('item/completed', { item: { ...answer, text: 'Hello world!' } })
+    emit('item/agentMessage/delta', { itemId: 'b', delta: 'late' })
+    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
+    await done
+    expect(final.blocks()).toEqual([{ type: 'text', text: 'Hello world!' }])
+    expect(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text))
+      .toEqual(['Hello', ' world', '!'])
+    expect(chunks.filter(chunk => chunk.type === 'block-end')).toHaveLength(1)
+  } finally {
+    await f.cleanup()
+  }
+})
 
 it.each(['bash', 'grep'])('stops %s with pending and queued calls without late writes', async tool => {
   const f = fixture(tool)
@@ -128,6 +405,64 @@ it('waits for an already closing child during disposal and handles late pipe err
   }
 })
 
+it('retains the registered alias across a tool-only continuation with reduced history', async () => {
+  const f = fixture('mcp__read')
+  try {
+    const callId = ToolCallId('historic')
+    f.setSessionMessages([
+      createAssistantMessage({
+        content: [{ type: 'tool-call', id: callId, name: 'dsh_mcp__read', arguments: '{}' }],
+        source: { provider: 'other', model: 'test' },
+      }),
+      createToolResultMessage({ callId, content: [{ type: 'text', text: 'old' }], isError: false }),
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'next' }] }),
+    ])
+    const first = new BlockAssembler()
+    await f.start(false, chunk => first.push(chunk))
+    expect(first.blocks()[0]).toMatchObject({ name: 'mcp__read' })
+    f.call(2)
+    const next = new BlockAssembler()
+    await f.start(true, chunk => next.push(chunk))
+    expect(next.blocks()[0]).toMatchObject({ name: 'mcp__read', id: '2' })
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('declines an empty MCP form requiring user input without asking for generic approval', async () => {
+  const f = fixture()
+  try {
+    await f.start()
+    f.send({ id: 8, method: 'mcpServer/elicitation/request', params: {
+      mode: 'form', requestedSchema: { type: 'object', properties: {} },
+      _meta: { codex_approval_kind: 'mcp_tool_call', tool_name: 'test', codex_requires_user_input: true },
+    } })
+    await tick()
+    expect(f.approval).not.toHaveBeenCalled()
+    expect(f.write.mock.calls.some(([data]) => String(data).includes('"action":"decline"'))).toBe(true)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each([{ value: null }, { value: 'bad' }, { value: 42 }, { value: [1] }])('rejects non-object tool arguments $value before dispatch', async ({ value }) => {
+  const f = fixture()
+  try {
+    await f.start()
+    f.send({ id: 8, method: 'item/tool/call', params: {
+      threadId: 't', turnId: 'u', callId: '8', namespace: 'dsh', tool: 'bash', arguments: value,
+    } })
+    const received: unknown[] = []
+    await expect(f.start(true, chunk => received.push(chunk))).rejects.toMatchObject({
+      failure: { code: 'INVALID_TOOL_ARGUMENTS' },
+    })
+    expect(received).toEqual([])
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
 it('cancels a pending approval during plugin disposal without writing its reply', async () => {
   const f = fixture()
   try {
@@ -147,6 +482,48 @@ it('cancels a pending approval during plugin disposal without writing its reply'
   }
 })
 
+it.each([
+  ['unauthorized', 'AUTH'],
+  ['rateLimitExceeded', 'RATE_LIMIT'],
+  ['usageLimitExceeded', 'QUOTA'],
+  ['projectSpendLimitExceeded', 'QUOTA'],
+  ['badRequest', 'INVALID_REQUEST'],
+  ['modelNotFound', 'UNKNOWN_MODEL'],
+  ['cyberPolicy', 'CONTENT_REFUSED'],
+  ['bioPolicy', 'CONTENT_REFUSED'],
+  ['misalignmentPolicyViolation', 'CONTENT_REFUSED'],
+  ['contextWindowExceeded', 'CONTEXT_WINDOW_EXCEEDED'],
+  [{ responseStreamDisconnected: { httpStatusCode: null } }, 'STREAM_CLOSED'],
+  ['futureError', 'SERVER'],
+] as const)('maps Codex %j on both terminal paths', async (codexErrorInfo, code) => {
+  for (const method of ['error', 'turn/completed']) {
+    const f = fixture()
+    try {
+      await f.start()
+      const received: unknown[] = []
+      const resumed = f.start(true, chunk => received.push(chunk))
+      await tick()
+      const error = { message: 'provider detail', codexErrorInfo }
+      const params = { threadId: 't', turnId: 'u', error }
+      f.send({ method: 'error', params: { ...params, error: { message: 'temporary' }, willRetry: true } })
+      f.send({ method: 'thread/tokenUsage/updated', params: {
+        threadId: 't', turnId: 'u',
+        tokenUsage: { last: { inputTokens: 10, cachedInputTokens: 2, outputTokens: 3, reasoningOutputTokens: 1 } },
+      } })
+      f.send({ method, params: { ...params, willRetry: false, turn: { id: 'u', status: 'failed', error } } })
+      await expect(resumed).rejects.toMatchObject({
+        message: expect.stringContaining(error.message), failure: { code },
+      })
+      expect(received).toEqual([{ type: 'usage', usage: {
+        inputTokens: 8, cacheReadTokens: 2, outputTokens: 3, reasoningTokens: 1, totalTokens: 13,
+      } }])
+      expect(f.terminate).toHaveBeenCalledOnce()
+    } finally {
+      await f.cleanup()
+    }
+  }
+})
+
 it.each(['error', 'turn/completed'])('preserves content refusal after a tool result via %s', async method => {
   const f = fixture()
   try {
@@ -160,6 +537,207 @@ it.each(['error', 'turn/completed'])('preserves content refusal after a tool res
       message: expect.stringContaining(error.message), failure: { code: 'CONTENT_REFUSED' },
     })
     expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each([1, 2])('recovers tool step %i in a new process without a previous final answer', async count => {
+  const original = fixture('lookup')
+  const transcript: Message[] = [
+    createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'test' }] }),
+  ]
+  try {
+    for (let id = 1; id <= count; id++) {
+      const step = new BlockAssembler()
+      if (id > 1) original.call(id)
+      await original.start(id > 1, chunk => step.push(chunk))
+      expect(step.replayState?.response).toMatchObject({ threadId: 't', turnId: 'u', sessionId: 'cancel' })
+      transcript.push(step.message({
+        provider: CODEX_APP_SERVER_PROVIDER, model: 'test',
+        replayState: JSON.parse(JSON.stringify(step.replayState)),
+      }), createToolResultMessage({
+        callId: ToolCallId(String(id)), content: [{ type: 'text', text: id === count ? 'saved' : 'ok' }], isError: false,
+      }))
+    }
+  } finally {
+    await original.cleanup()
+  }
+  const restarted = fixture('lookup', 't', false)
+  try {
+    restarted.setSessionMessages(transcript)
+    await restarted.start(true, undefined, 'stop')
+    const frames = restarted.write.mock.calls.filter(([data]) => String(data).trim()).map(([data]) => JSON.parse(String(data)))
+      .filter(frame => /^(thread\/|turn\/start)/.test(frame.method))
+    expect(frames.map(frame => frame.method)).toEqual(['thread/resume', 'turn/start'])
+    expect(frames[1].params).toMatchObject({
+      threadId: 't', input: [], toolOutput: { namespace: 'dsh', name: 'lookup', output: 'saved', retain: true },
+    })
+  } finally {
+    await restarted.cleanup()
+  }
+})
+
+it.each(['same', 'catalog', 'session', 'intervening', 'legacy', 'downgrade'])('selects the correct thread for a %s checkpoint', async scenario => {
+  const f = fixture('lookup', 't', true, scenario === 'downgrade' ? 'downgrade' : 'ok')
+  try {
+    const tool = { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } }
+    const previous = createAssistantMessage({
+      content: [{ type: 'text', text: 'prior answer' }],
+      source: { provider: CODEX_APP_SERVER_PROVIDER, model: 'test', replayState: { response: {
+        kind: 'codex-app-server', version: 1, threadId: 't', turnId: 'previous',
+        sessionId: scenario === 'session' ? 'parent' : String(f.sessionId),
+        systemSignature: '["test","test"]',
+        ...(scenario === 'legacy' ? {} : { toolPolicyVersion: 1 }),
+        toolSignature: codexToolSignature(scenario === 'catalog' ? [] : [tool]),
+      } } },
+    })
+    const user = (text: string) => createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
+    const other = createAssistantMessage({
+      content: [{ type: 'text', text: 'other answer' }],
+      source: { provider: 'other', model: 'test' },
+    })
+    f.setSessionMessages([user('old'), previous,
+      ...(scenario === 'intervening' ? [user('middle'), other] : []), user('new')])
+    if (scenario === 'downgrade') {
+      await expect(f.start()).rejects.toThrow(/tool policy/)
+      expect(f.write.mock.calls.some(([data]) => String(data).includes('thread/resume'))).toBe(true)
+      expect(f.write.mock.calls.some(([data]) => String(data).includes('turn/start'))).toBe(false)
+      return
+    }
+    await f.start()
+    const frames = f.write.mock.calls.filter(([data]) => String(data).trim()).map(([data]) => JSON.parse(String(data)))
+      .filter(frame => /^(thread\/|turn\/start)/.test(frame.method))
+    expect(frames.map(frame => frame.method)).toEqual(scenario === 'same'
+      ? ['thread/resume', 'turn/start']
+      : ['thread/start', 'thread/inject_items', 'turn/start'])
+    expect(frames.at(-1).params.input).toEqual([{ type: 'text', text: 'new', text_elements: [] }])
+    expect(frames[0].params).toMatchObject({
+      model: 'test', sandbox: 'read-only', approvalPolicy: 'on-request',
+      developerInstructions: expect.stringContaining('dsh dynamic-tool namespace'),
+      config: { features: { shell_tool: false, unified_exec: false, plugins: false } },
+    })
+    if (scenario === 'same') {
+      expect(frames[0].params).not.toHaveProperty('dynamicTools')
+      expect(frames[0].params).not.toHaveProperty('ephemeral')
+    } else {
+      expect(frames[0].params.dynamicTools[0].tools[0].name).toBe('lookup')
+      expect(frames[1].params.items.map((item: { content: { text: string }[] }) => item.content[0]?.text))
+        .toEqual(scenario === 'intervening' ? ['old', 'prior answer', 'middle', 'other answer'] : ['old', 'prior answer'])
+    }
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound', 'duplicate'])('checks %s ownership for canonical App Server toolOutput recovery', async scenario => {
+  const f = fixture('lookup', scenario === 'thread' ? 'unexpected' : 't')
+  try {
+    const callId = ToolCallId(scenario === 'duplicate' ? '1' : 'lookup-call')
+    const checkpoint = createAssistantMessage({
+      content: [{ type: 'text', text: 'prior answer' }],
+      source: {
+        provider: CODEX_APP_SERVER_PROVIDER,
+        model: 'test',
+        replayState: {
+          response: {
+            kind: 'codex-app-server', version: 1, threadId: 't', turnId: 'previous-turn',
+            sessionId: scenario === 'session' ? 'parent' : String(f.sessionId), systemSignature: '["test","test"]',
+            toolPolicyVersion: 1,
+            toolSignature: codexToolSignature(scenario === 'catalog' ? [] : [
+              { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } },
+            ]),
+          },
+        },
+      },
+    })
+    const toolCall = createAssistantMessage({
+      content: [{ type: 'tool-call', id: callId, name: 'lookup', arguments: '{"key":"value"}' }],
+      source: { provider: CODEX_APP_SERVER_PROVIDER, model: 'test', replayState: scenario === 'unbound' ? undefined : {
+        response: {
+          ...(checkpoint.source.replayState as { response: object }).response,
+          turnId: 'current-turn', pendingCallId: scenario === 'wrong-id' ? 'other' : callId,
+        },
+      } },
+    })
+    const toolResult = createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'persisted result' }],
+      isError: false,
+    })
+    // The adapter request itself contains only the tool result. The Session log
+    // still carries the original call and checkpoint needed for safe recovery.
+    const requestMessages = [toolResult]
+    const adapter = f.adapter as unknown as {
+      stream: (options: Record<string, unknown>) => AsyncIterable<Record<string, unknown>>
+    }
+    f.setSessionMessages([
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'lookup this' }] }),
+      checkpoint,
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'lookup this' }] }),
+      toolCall,
+      ...(scenario === 'missing' ? [] : [toolResult]),
+    ])
+    if (scenario === 'duplicate') {
+      await expect(f.start(true)).rejects.toThrow(/duplicate dynamic tool call ID/)
+      return
+    }
+    if (['missing', 'wrong-id', 'unbound'].includes(scenario)) {
+      await expect(f.start(true)).rejects.toThrow(/checkpoint|unknown tool outcome/)
+      expect(f.write).not.toHaveBeenCalled()
+      return
+    }
+    if (scenario === 'thread') {
+      await expect(f.start(true)).rejects.toThrow(/thread ID/)
+      expect(f.write.mock.calls.some(([data]) => String(data).includes('turn/start'))).toBe(false)
+      expect(f.terminate).toHaveBeenCalledOnce()
+      return
+    }
+    if (scenario !== 'same') {
+      await expect(f.start(true)).rejects.toThrow(/session|catalog/)
+      expect(f.write).not.toHaveBeenCalled()
+      return
+    }
+    const chunks = []
+    for await (const chunk of adapter.stream({
+      provider: CODEX_APP_SERVER_PROVIDER,
+      model: 'test',
+      sessionId: f.sessionId,
+      signal: f.signal.signal,
+      system: 'test',
+      tools: [{ name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } }],
+      messages: requestMessages,
+    })) chunks.push(chunk)
+    const startRequest = f.write.mock.calls
+      .flatMap(([data]) => {
+        try {
+          return [JSON.parse(String(data)) as { method?: string; params?: Record<string, unknown> }]
+        } catch {
+          return []
+        }
+      })
+      .find(frame => frame.method === 'turn/start')
+    expect(startRequest?.params).toMatchObject({
+      threadId: 't',
+      input: [],
+      toolOutput: { namespace: 'dsh', name: 'lookup', output: 'persisted result', retain: true },
+    })
+    const resumeRequest = f.write.mock.calls
+      .flatMap(([data]) => {
+        try {
+          return [JSON.parse(String(data)) as { method?: string; params?: Record<string, unknown> }]
+        } catch {
+          return []
+        }
+      })
+      .find(frame => frame.method === 'thread/resume')
+    expect(resumeRequest?.params).toMatchObject({
+      threadId: 't', excludeTurns: true, sandbox: 'read-only', approvalPolicy: 'on-request',
+      developerInstructions: expect.stringContaining('dsh dynamic-tool namespace'),
+      config: { features: { shell_tool: false, unified_exec: false }, web_search: 'disabled' },
+    })
+    expect(resumeRequest?.params).not.toHaveProperty('dynamicTools')
+    expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
   } finally {
     await f.cleanup()
   }

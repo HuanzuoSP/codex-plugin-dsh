@@ -22,6 +22,108 @@ import {
 import type { CodexImageAttachments } from '../src/images.ts'
 
 const runLive = process.env.RUN_CODEX_LIVE === '1'
+
+// Exercise the actual App Server, without compacting any existing user thread.
+async function compactProbe(adapter: CodexAppServerAdapter, threadId: string, catalogSignature: string): Promise<void> {
+  const signal = AbortSignal.timeout(120_000)
+  const connection = await adapter['openConnection'](process.cwd(), signal, async method => {
+    throw new Error('Unexpected request during compaction: ' + method)
+  })
+  const abort = () => { void connection.close() }
+  signal.addEventListener('abort', abort, { once: true })
+  try {
+    await connection.initialize(signal)
+    const config = await adapter['isolationConfig'](connection, signal)
+    const toolSourcePolicy = { mode: 'dynamicOnly', version: 1, catalogSignature }
+    const resumed = await connection.request('thread/resume', {
+      threadId, config, toolSourcePolicy, sandbox: 'read-only', approvalPolicy: 'on-request', excludeTurns: true,
+    }, signal)
+    expect(resumed).toMatchObject({ thread: { id: threadId }, toolSourcePolicy })
+    await connection.request('thread/compact/start', { threadId }, signal)
+    let compacted = false
+    for await (const { method, params } of connection.notifications()) {
+      if (params.threadId !== threadId) continue
+      if (method === 'thread/compacted' ||
+        (method === 'item/completed' && (params.item as { type: string }).type === 'contextCompaction')) {
+        compacted = true
+      }
+      if (method === 'turn/completed') {
+        expect(params.turn).toMatchObject({ status: 'completed' })
+        expect(compacted).toBe(true)
+        return
+      }
+    }
+    throw new Error('No completed compaction')
+  } finally {
+    signal.removeEventListener('abort', abort)
+    await connection.close()
+  }
+}
+
+const longRecovery = process.env.RUN_CODEX_RECOVERY_LONG === '1'
+it.skipIf(process.env.RUN_CODEX_RECOVERY_LIVE !== '1')('retains echo across compaction and restart, rebuilds on model change', async () => {
+  const messages: GenerateOptions['messages'][number][] = []
+  const ids: string[] = []
+  let firstModel = ''
+  const rounds = longRecovery ? 60 : 2
+  const compactAt = rounds / 2
+  let signature = ''
+  for (let round = 1; round <= rounds + 1; round++) {
+    const switched = round > rounds
+    const marker = switched ? 'SWITCHED' : 'PROBE' + String(round).padStart(3, '0')
+    const { runtime, adapter, sessionId } = await liveAdapter({
+      readImage: async ref => ({ ref, data: pixelBytes }),
+      saveImage: async () => { throw new Error('unexpected image') },
+    })
+    try {
+      const models = await adapter.listModels(CODEX_APP_SERVER_PROVIDER)
+      firstModel ||= process.env.RECOVERY_MODEL || models[0]!.id
+      const model = switched ? models.find(m => m.id !== firstModel)!.id : firstModel
+      const provider = CODEX_APP_SERVER_PROVIDER
+      messages.push(createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: 'Call dsh echo once with text ' + marker + ' and reply with the returned text.' }],
+      }))
+      const options: GenerateOptions = {
+        model, provider, sessionId, messages: [...messages],
+        system: 'Use the supplied DSH echo tool before answering each user request.',
+        tools: [{ name: 'echo', description: 'Returns the given text.', parameters: {
+          type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false,
+        } }],
+      }
+      const request = new BlockAssembler()
+      for await (const chunk of adapter.stream(options)) request.push(chunk)
+      const calls = request.blocks().filter(b => b.type === 'tool-call')
+      expect(calls, marker).toHaveLength(1)
+      const call = calls[0]
+      if (call?.type !== 'tool-call') throw new Error(marker + ' missing tool call')
+      expect(call.name).toBe('echo')
+      expect(JSON.parse(call.arguments)).toEqual({ text: marker })
+      messages.push(request.message({ provider, model, replayState: request.replayState }),
+        createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: marker }], isError: false }))
+      const response = new BlockAssembler()
+      for await (const chunk of adapter.stream({ ...options, messages: [...messages] })) response.push(chunk)
+      expect(response.finish.kind).toBe('stop')
+      expect(response.blocks().some(b => b.type === 'text' && b.text.includes(marker))).toBe(true)
+      messages.push(response.message({ provider, model, replayState: response.replayState }))
+      const { threadId: id, toolSignature } = response.replayState?.response as { threadId: string; toolSignature: string }
+      expect(id).toBeTruthy()
+      expect(request.replayState?.response).toMatchObject({ threadId: id, toolSignature, toolPolicyVersion: 1 })
+      expect(toolSignature).toMatch(/^[0-9a-f]{64}$/)
+      signature ||= toolSignature
+      expect(toolSignature).toBe(signature)
+      ids.push(id)
+      if (switched) expect(id).not.toBe(ids[0])
+      else expect(id).toBe(ids[0])
+      if (round === compactAt) await compactProbe(adapter, id, toolSignature)
+      if (longRecovery) console.info({ round, threadId: id, signature, compacted: round === compactAt, switched })
+    } finally {
+      await adapter.dispose()
+      await runtime.fiber.dispose()
+    }
+  }
+}, longRecovery ? 7_200_000 : 600_000)
+
 const runToolLive = process.env.RUN_CODEX_TOOL_LIVE === '1'
 const runImageGenerationLive = process.env.RUN_CODEX_IMAGE_LIVE === '1'
 const pixelBytes = Uint8Array.from(Buffer.from(
@@ -49,7 +151,7 @@ const dshSkillTool: ToolSchema = {
 }
 
 const config: AdapterConfig = {
-  executable: 'codex',
+  executable: process.env.RECOVERY_CODEX_EXE || 'codex',
   env: {},
   modelCacheMs: 0,
   catalogTimeoutMs: 20_000,
@@ -64,6 +166,10 @@ async function liveAdapter(attachments: CodexImageAttachments): Promise<{
   adapter: CodexAppServerAdapter
   sessionId: ReturnType<typeof SessionId>
 }> {
+  // The Windows Job runner only enters its IPC loop when import.meta.main is true.
+  if (process.platform === 'win32' && typeof import.meta.main !== 'boolean') {
+    throw new Error(`Windows live tests require Node with import.meta.main (for example Node 24.22.3), got ${process.version}`)
+  }
   const runtime = new Context()
   await runtime.plugin(LocalSubprocessRuntime)
   const sessionId = SessionId('codex-plugin-live')
@@ -72,6 +178,7 @@ async function liveAdapter(attachments: CodexImageAttachments): Promise<{
     events: [],
   }
   const ctx = Object.assign(runtime, {
+    agents: { get: (id: string) => id === sessionId ? { id } : undefined },
     sessions: { get: (id: string) => id === sessionId ? session : undefined },
     attachments,
   })
@@ -109,7 +216,7 @@ it.skipIf(!runLive)('discovers local Codex models and completes a real App Serve
     .join('')
   expect(assembled.finish.kind).toBe('stop')
   expect(text.trim()).toBe('DSH_CODEX_APP_SERVER_OK')
-  expect(assembled.replayState).toMatchObject({
+  expect(assembled.replayState?.response).toMatchObject({
     kind: 'codex-app-server',
     version: 1,
     sessionId,
@@ -117,7 +224,7 @@ it.skipIf(!runLive)('discovers local Codex models and completes a real App Serve
   await runtime.fiber.dispose()
 }, 6 * 60_000)
 
-it.skipIf(!runImageGenerationLive)('returns a real App Server image generation as a DSH image block', async () => {
+it.skipIf(!runImageGenerationLive)('does not generate images through native tools in DSH-only threads', async () => {
   let generated: SaveImageAttachment | undefined
   const { runtime, adapter, sessionId } = await liveAdapter({
     readImage: async ref => ({ ref, data: pixelBytes }),
@@ -163,9 +270,8 @@ it.skipIf(!runImageGenerationLive)('returns a real App Server image generation a
   })) assembled.push(chunk)
 
   expect(assembled.finish.kind).toBe('stop')
-  expect(assembled.blocks().some(block => block.type === 'image')).toBe(true)
-  expect(generated?.mediaType).toBe('image/png')
-  expect(generated?.data.slice(0, 8)).toEqual(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  expect(assembled.blocks().some(block => block.type === 'image')).toBe(false)
+  expect(generated).toBeUndefined()
   await runtime.fiber.dispose()
 }, 10 * 60_000)
 
@@ -231,11 +337,13 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   expect(second.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim()).toBe(
     'DSH_STEER_OK',
   )
-  expect(second.replayState).toMatchObject({
+  expect(second.replayState?.response).toMatchObject({
     kind: 'codex-app-server',
     toolSignature: expect.any(String),
   })
 
+  const originalThread = (second.replayState?.response as { threadId?: string })?.threadId
+  expect(originalThread).toBeTruthy()
   const firstFinal = second.message({
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
@@ -256,7 +364,7 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   expect(inheritedCall.finish.kind).toBe('tool-calls')
   const inherited = inheritedCall.blocks().find(block => block.type === 'tool-call')
   expect(inherited).toMatchObject({ type: 'tool-call', name: 'echo', arguments: '{"text":"INHERITED"}' })
-  if (inherited?.type !== 'tool-call') throw new Error('forked App Server thread did not retain the DSH echo tool')
+  if (inherited?.type !== 'tool-call') throw new Error('resumed App Server thread did not retain the DSH echo tool')
 
   const inheritedAssistant = inheritedCall.message({
     provider: CODEX_APP_SERVER_PROVIDER,
@@ -276,6 +384,7 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   expect(inheritedFinal.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim()).toBe(
     'received:INHERITED',
   )
+  expect(inheritedFinal.replayState?.response).toMatchObject({ threadId: originalThread })
   const inheritedCompleted = inheritedFinal.message({
     provider: CODEX_APP_SERVER_PROVIDER,
     model: model!.id,
@@ -318,7 +427,7 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   expect(changedCall.finish.kind).toBe('tool-calls')
   const changed = changedCall.blocks().find(block => block.type === 'tool-call')
   expect(changed).toMatchObject({ type: 'tool-call', name: 'changed_echo', arguments: '{"text":"UPDATED"}' })
-  if (changed?.type !== 'tool-call') throw new Error('forked App Server thread did not update its DSH tool catalog')
+  if (changed?.type !== 'tool-call') throw new Error('rebuilt App Server thread did not update its DSH tool catalog')
 
   const changedAssistant = changedCall.message({
     provider: CODEX_APP_SERVER_PROVIDER,
@@ -335,6 +444,8 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
     messages: [...changedBase.messages, changedAssistant, changedResult],
   })) changedFinal.push(chunk)
   expect(changedFinal.finish.kind).toBe('stop')
+  expect(changedFinal.replayState?.response).toMatchObject({ threadId: expect.any(String) })
+  expect(changedFinal.replayState?.response).not.toMatchObject({ threadId: originalThread })
   expect(changedFinal.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim()).toBe(
     'received:UPDATED',
   )

@@ -1,16 +1,28 @@
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
-const output = join(root, 'lib')
-rmSync(output, { recursive: true, force: true })
+const candidate = process.argv[2] === '--candidate'
+if (process.argv.length > (candidate ? 3 : 2)) throw new Error('Usage: node scripts/build.mjs [--candidate]')
+let destination = root
+if (candidate) {
+  const builds = join(root, '.candidates')
+  mkdirSync(builds, { recursive: true })
+  destination = mkdtempSync(join(builds, 'plugin-'))
+  for (const file of ['package.json', 'cordis.patch.yml', 'LICENSE']) {
+    copyFileSync(join(root, file), join(destination, file))
+  }
+}
+const output = join(destination, 'lib')
+if (!candidate) rmSync(output, { recursive: true, force: true })
 
 const result = spawnSync(process.execPath, [
   join(root, 'node_modules/typescript/bin/tsc'),
   '--project',
   join(root, 'tsconfig.build.json'),
+  '--outDir', output,
 ], {
   cwd: root,
   stdio: 'inherit',
@@ -40,4 +52,12 @@ for (const [from, to] of [
   const source = join(output, from)
   if (!existsSync(source)) throw new Error(`Missing TypeScript build output: ${source}`)
   renameSync(source, join(output, to))
+}
+
+if (candidate) {
+  const plugin = await import(pathToFileURL(join(output, 'index.mjs')).href)
+  if (plugin.name !== 'codex-plugin-dsh' || typeof plugin.apply !== 'function') {
+    throw new Error('Invalid candidate plugin entry point')
+  }
+  console.log(destination)
 }
