@@ -2,3 +2,5 @@
 - insert:
     - id: codex-app-server-provider
       name: codex-plugin-dsh
+    - id: codex-preset-registration
+      name: codex-plugin-dsh/preset

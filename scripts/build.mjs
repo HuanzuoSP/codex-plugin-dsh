@@ -11,7 +11,7 @@ if (candidate) {
   const builds = join(root, '.candidates')
   mkdirSync(builds, { recursive: true })
   destination = mkdtempSync(join(builds, 'plugin-'))
-  for (const file of ['package.json', 'cordis.patch.yml', 'LICENSE']) {
+  for (const file of ['package.json', 'cordis.patch.yml', 'preset.mjs', 'LICENSE']) {
     copyFileSync(join(root, file), join(destination, file))
   }
 }

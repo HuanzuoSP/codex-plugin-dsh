@@ -31,10 +31,12 @@
       "types": "./lib/index.d.mts",
       "default": "./lib/index.mjs"
     },
+    "./preset": "./preset.mjs",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
   "files": [
+    "preset.mjs",
     "lib",
     "src",
     "docs",
@@ -55,7 +57,8 @@
     "test:live": "vitest run tests/live.spec.ts"
   },
   "dependencies": {
-    "@deepseek-ai/schemastery": "~3.20.0-alpha.3"
+    "@deepseek-ai/schemastery": "~3.20.0-alpha.3",
+    "yaml": "2.9.1"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.2.0-alpha.3",
