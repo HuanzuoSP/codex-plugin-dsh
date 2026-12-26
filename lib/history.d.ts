@@ -30,6 +30,7 @@ export interface CodexImageInput {
 export type CodexImageUrlResolver = (attachment: ImageAttachmentRef) => Promise<string>;
 /** History work required before the current App Server turn starts. */
 export interface PreparedCodexHistory {
+    readonly recoveryOnly?: boolean;
     readonly checkpoint?: CodexReplayState;
     readonly injectItems: readonly Record<string, unknown>[];
     readonly turnInput: readonly (CodexTextInput | CodexImageInput)[];
@@ -40,8 +41,7 @@ export interface PreparedCodexHistory {
     };
 }
 export declare function removesOwnBundle(name: string, args: unknown): boolean;
-/** A provider can disappear before its own successful uninstall reaches Codex.
- * Only import this as completed history on fresh user input, never answer a pending RPC. */
+/** Detach narrowly identified interruptions on fresh input. Never answer a pending RPC. */
 export declare function verifyOrRebuildHistory(history: PreparedCodexHistory, thread: unknown, messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, names: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;
 /** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
 export declare function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void;
@@ -55,3 +55,21 @@ export declare function responseItems(messages: readonly RequestMessage[], resol
  * @returns Work required to construct the matching App Server thread.
  */
 export declare function prepareCodexHistory(messages: readonly RequestMessage[], provider: string, resolveImageUrl: CodexImageUrlResolver, ignoreCheckpoint?: boolean, codexToolNames?: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;
+/**
+ * Rebuild an App Server thread after DSH completed the dynamic-tool step that
+ * changed its tool catalog. The old thread cannot accept new declarations, so
+ * its pending call is abandoned and the completed DSH call/result pair is
+ * imported into a fresh thread that starts with the current catalog.
+ *
+ * Developer tool-addition/removal messages describe a catalog change relative
+ * to the old thread. The fresh thread declares the current catalog up front,
+ * so those messages are omitted instead of being replayed as user content.
+ * @param messages - Canonical DSH transcript after the matching tool result.
+ * @param provider - Registered Codex provider route.
+ * @param resolveImageUrl - Durable-image resolver for imported history.
+ * @param codexToolNames - Wire aliases for the current and historical tools.
+ * @returns Complete represented history to import, plus any trailing current
+ *   user input. With no trailing input, the empty turn wakes the new thread on
+ *   the already recorded function_call_output.
+ */
+export declare function prepareCodexToolStepRebuild(messages: readonly RequestMessage[], provider: string, resolveImageUrl: CodexImageUrlResolver, codexToolNames?: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;

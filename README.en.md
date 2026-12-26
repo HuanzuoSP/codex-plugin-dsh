@@ -75,7 +75,7 @@ By default, DSH looks up `codex` on the subprocess environment’s `PATH`. To se
 
 Codex receives only the tools available to the current DSH session. The selected preset and approval policy govern execution. Models with image input can receive DSH image attachments. Use an authorized DSH tool to generate images. The plugin rejects native Codex image generation.
 
-DSH stores the session transcript. Codex manages its own thread and internal compaction. Changes to the model, system instructions, or tool catalog can cause an ordinary request to rebuild the thread from supported history. A rebuild cannot preserve private reasoning or internal compaction state, and importing assistant images is unsupported. The DSH preset determines whether `/compact` is available.
+DSH stores the session transcript. Codex manages its own thread and internal compaction. Changes to the model, system instructions, or tool catalog can cause an ordinary request to rebuild the thread from supported history. When a skill adds tools after its call completes, the plugin rebuilds the thread with the updated catalog and imports the completed call/result pair before continuing. A rebuild cannot preserve private reasoning or internal compaction state, and importing assistant images is unsupported. The DSH preset determines whether `/compact` is available.
 
 ## Troubleshooting
 

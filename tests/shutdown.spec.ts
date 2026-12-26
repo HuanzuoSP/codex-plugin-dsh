@@ -722,7 +722,7 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
       expect(f.terminate).toHaveBeenCalledOnce()
       return
     }
-    if (scenario !== 'same') {
+    if (scenario === 'session') {
       await expect(f.start(true)).rejects.toThrow(/session|catalog/)
       expect(f.write).not.toHaveBeenCalled()
       return
@@ -751,7 +751,7 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
       input: [],
     })
     expect(startRequest?.params).not.toHaveProperty('toolOutput')
-    const resumeRequest = f.write.mock.calls
+    const requests = f.write.mock.calls
       .flatMap(([data]) => {
         try {
           return [JSON.parse(String(data)) as { method?: string; params?: Record<string, unknown> }]
@@ -759,13 +759,31 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
           return []
         }
       })
-      .find(frame => frame.method === 'thread/resume')
-    expect(resumeRequest?.params).toMatchObject({
-      threadId: 't', excludeTurns: false, sandbox: 'read-only', approvalPolicy: 'on-request',
-      developerInstructions: expect.stringContaining('dsh dynamic-tool namespace'),
-      config: { features: { shell_tool: false, unified_exec: false }, web_search: 'disabled' },
-    })
-    expect(resumeRequest?.params).not.toHaveProperty('dynamicTools')
+    if (scenario === 'same') {
+      const resumeRequest = requests.find(frame => frame.method === 'thread/resume')
+      expect(resumeRequest?.params).toMatchObject({
+        threadId: 't', excludeTurns: false, sandbox: 'read-only', approvalPolicy: 'on-request',
+        developerInstructions: expect.stringContaining('dsh dynamic-tool namespace'),
+        config: { features: { shell_tool: false, unified_exec: false }, web_search: 'disabled' },
+      })
+      expect(resumeRequest?.params).not.toHaveProperty('dynamicTools')
+    } else {
+      // A catalog mismatch after the matching DSH result rebuilds instead of
+      // moving the unresolved call to the new thread.
+      expect(requests.some(frame => frame.method === 'thread/resume')).toBe(false)
+      const rebuild = requests.find(frame => frame.method === 'thread/start')
+      expect(rebuild?.params?.dynamicTools).toMatchObject([{
+        name: 'dsh', tools: [{ name: 'lookup' }],
+      }])
+      expect(requests.find(frame => frame.method === 'thread/inject_items')?.params?.items)
+        .toMatchObject([
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'lookup this' }] },
+          { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'prior answer' }] },
+          { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'lookup this' }] },
+          { type: 'function_call', call_id: callId, name: 'lookup', arguments: '{"key":"value"}' },
+          { type: 'function_call_output', call_id: callId, output: 'persisted result' },
+        ])
+    }
     expect(chunks.at(-1)).toMatchObject({ type: 'finish', reason: { kind: 'tool-calls' } })
   } finally {
     await f.cleanup()

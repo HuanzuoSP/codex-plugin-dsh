@@ -451,3 +451,106 @@ it.skipIf(!runToolLive)('pauses a real App Server turn while the DSH loop execut
   )
   await runtime.fiber.dispose()
 }, 10 * 60_000)
+
+it.skipIf(!runToolLive)('rebuilds a real App Server thread when DSH adds a tool during a pending call', async () => {
+  const { runtime, adapter, sessionId } = await liveAdapter({
+    readImage: async ref => ({ ref, data: pixelBytes }),
+    saveImage: async () => { throw new Error('unexpected generated image') },
+  })
+  try {
+    const models = await adapter.listModels(CODEX_APP_SERVER_PROVIDER)
+    const model = models[0]
+    expect(model).toBeDefined()
+    const documentConvert: ToolSchema = {
+      name: 'document_convert',
+      description: 'Converts the supplied text and returns the converted text.',
+      parameters: {
+        type: 'object',
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+        additionalProperties: false,
+      },
+    }
+    const input = createUserMessage({
+      source: { kind: 'user' },
+      content: [{
+        type: 'text',
+        text: 'Call the dsh skill tool exactly once with {"name":"office"}. After it returns, call document_convert '
+          + 'with {"text":"HARNESS"} and reply with exactly the returned text.',
+      }],
+    })
+    const base: GenerateOptions = {
+      provider: CODEX_APP_SERVER_PROVIDER,
+      model: model!.id,
+      messages: [input],
+      system: 'You must use the supplied DSH dynamic tools before answering. Follow the user request exactly.',
+      tools: [dshSkillTool],
+      sessionId,
+    }
+
+    const first = new BlockAssembler()
+    for await (const chunk of adapter.stream(base)) first.push(chunk)
+    expect(first.finish.kind).toBe('tool-calls')
+    const skillCall = first.blocks().find(block => block.type === 'tool-call')
+    expect(skillCall).toMatchObject({ type: 'tool-call', name: 'skill' })
+    if (skillCall?.type !== 'tool-call') throw new Error('real App Server did not request the DSH skill tool')
+
+    const firstAssistant = first.message({
+      provider: CODEX_APP_SERVER_PROVIDER,
+      model: model!.id,
+      replayState: first.replayState,
+    })
+    const skillResult = createToolResultMessage({
+      callId: skillCall.id,
+      content: [{ type: 'text', text: 'The office skill is loaded. document_convert is now available.' }],
+      isError: false,
+    })
+    const added = new BlockAssembler()
+    for await (const chunk of adapter.stream({
+      ...base,
+      tools: [dshSkillTool, documentConvert],
+      messages: [input, firstAssistant, skillResult],
+    })) added.push(chunk)
+    expect(added.finish.kind).toBe('tool-calls')
+    const convertCall = added.blocks().find(block => block.type === 'tool-call')
+    expect(convertCall).toMatchObject({
+      type: 'tool-call', name: 'document_convert', arguments: '{"text":"HARNESS"}',
+    })
+    if (convertCall?.type !== 'tool-call') {
+      throw new Error('rebuilt real App Server thread did not activate the added DSH tool')
+    }
+    expect(added.replayState?.response).toMatchObject({
+      kind: 'codex-app-server', version: 1, sessionId,
+      threadId: expect.any(String), pendingCallId: convertCall.id,
+    })
+    expect((added.replayState?.response as { threadId?: string }).threadId)
+      .not.toBe((first.replayState?.response as { threadId?: string }).threadId)
+
+    const secondAssistant = added.message({
+      provider: CODEX_APP_SERVER_PROVIDER,
+      model: model!.id,
+      replayState: added.replayState,
+    })
+    const convertResult = createToolResultMessage({
+      callId: convertCall.id,
+      content: [{ type: 'text', text: 'HARNESS' }],
+      isError: false,
+    })
+    const final = new BlockAssembler()
+    for await (const chunk of adapter.stream({
+      ...base,
+      tools: [dshSkillTool, documentConvert],
+      messages: [input, firstAssistant, skillResult, secondAssistant, convertResult],
+    })) final.push(chunk)
+    expect(final.finish.kind).toBe('stop')
+    expect(final.blocks().filter(block => block.type === 'text').map(block => block.text).join('').trim())
+      .toContain('HARNESS')
+    expect(final.replayState?.response).toMatchObject({
+      threadId: (added.replayState?.response as { threadId?: string }).threadId,
+      toolSignature: expect.any(String),
+    })
+  } finally {
+    await adapter.dispose()
+    await runtime.fiber.dispose()
+  }
+}, 10 * 60_000)

@@ -28,9 +28,11 @@ export class TurnStatus {
   private verified = false
   private pending = false
 
-  constructor(private readonly tools: number, private readonly catalogWindow?: number) {}
+  constructor(private tools: number, private catalogWindow?: number) {}
 
-  bind(thread: string, turn: string, verified: boolean): void {
+  bind(thread: string, turn: string, verified: boolean, tools = this.tools, catalogWindow = this.catalogWindow): void {
+    this.tools = tools
+    this.catalogWindow = catalogWindow
     this.thread = reference(thread)
     this.turn = reference(turn)
     this.verified = verified

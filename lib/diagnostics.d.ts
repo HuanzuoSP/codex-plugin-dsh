@@ -1,7 +1,7 @@
 type State = 'starting' | 'model' | 'tool' | 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost' | 'verification-required';
 export declare class TurnStatus {
-    private readonly tools;
-    private readonly catalogWindow?;
+    private tools;
+    private catalogWindow?;
     private readonly start;
     private elapsed?;
     private thread?;
@@ -17,7 +17,7 @@ export declare class TurnStatus {
     private verified;
     private pending;
     constructor(tools: number, catalogWindow?: number | undefined);
-    bind(thread: string, turn: string, verified: boolean): void;
+    bind(thread: string, turn: string, verified: boolean, tools?: number, catalogWindow?: number | undefined): void;
     call(id: string): void;
     reply(success: boolean): void;
     compact(id: unknown): void;

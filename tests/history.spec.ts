@@ -5,6 +5,7 @@ import {
 import {
   ToolCallId,
   createAssistantMessage,
+  createDeveloperMessage,
   createToolResultMessage,
   createUserMessage,
   type Message,
@@ -14,6 +15,7 @@ import {
   verifyOrRebuildHistory,
   assertRecordedToolResult,
   prepareCodexHistory,
+  prepareCodexToolStepRebuild,
   responseItems,
   type CodexReplayState,
 } from '../src/history.ts'
@@ -109,6 +111,35 @@ describe('prepareCodexHistory', () => {
     })
     await expect(prepareCodexHistory([user('first'), assistant, user('second')], provider, resolveImageUrl))
       .resolves.toMatchObject({ checkpoint: first, injectItems: [], turnInput: [{ text: 'second' }] })
+  })
+
+  it('detaches an aborted Bash call only on explicit fresh recovery input', async () => {
+    const id = ToolCallId('abort')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'bash', arguments: '{"command":"never-repeat"}' }],
+      source: { provider, model: 'gpt-test', replayState: state },
+    })
+    const names = new Map([['bash', 'bash']])
+    const skip = user('跳过中断命令')
+    const context = createUserMessage({ content: [{ type: 'text', text: '跳过中断命令' }], source: { kind: 'user-approval' } })
+    async function recover(input: Message[], text = 'Error: tool call aborted', isError = true, items: unknown[] = []) {
+      const result = createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError })
+      const messages = [user('query'), call, result, ...input]
+      const history = await prepareCodexHistory(messages, provider, resolveImageUrl, false, names)
+      return verifyOrRebuildHistory(history, { id: state.threadId, turns: [{ id: state.turnId, items }] }, messages, resolveImageUrl, names)
+    }
+    const rebuilt = await recover([user('old retry'), skip, context])
+    expect(rebuilt.recoveryOnly).toBe(true)
+    expect(rebuilt.checkpoint).toBeUndefined()
+    expect(rebuilt.toolOutput).toBeUndefined()
+    expect(JSON.stringify(rebuilt)).not.toMatch(/never-repeat|old retry/)
+    for (const input of [[], [context], [skip, user('继续')], [user('继续')]]) {
+      await expect(recover(input)).rejects.toThrow('[missing-call]')
+    }
+    await expect(recover([skip], 'other')).rejects.toThrow('[missing-call]')
+    await expect(recover([skip], undefined, false)).rejects.toThrow('[missing-call]')
+    await expect(recover([skip], undefined, true, [{ id }])).rejects.toThrow('[call-type-mismatch]')
   })
 
   it('imports confirmed provider removal only on fresh input without replaying the call', async () => {
@@ -416,6 +447,76 @@ describe('prepareCodexHistory', () => {
       provider,
       resolveImageUrl,
     )).rejects.toThrow('no compatible App Server checkpoint')
+  })
+
+  it('rebuilds a completed pending tool step and omits tool-change notices', async () => {
+    const id = ToolCallId('skill-call')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'skill', arguments: '{"name":"office"}' }],
+      source: { provider, model: 'gpt-test', replayState: { response: state } },
+    })
+    const result = createToolResultMessage({
+      callId: id, content: [{ type: 'text', text: 'office skill loaded' }], isError: false,
+    })
+    const developer = createDeveloperMessage({
+      source: { kind: 'tool-registry' },
+      content: [{ type: 'tool-addition', toolName: 'document_convert' }],
+    })
+    const prepared = await prepareCodexToolStepRebuild(
+      [user('use the office skill'), call, result, developer],
+      provider,
+      resolveImageUrl,
+      new Map([['skill', 'skill'], ['document_convert', 'document_convert']]),
+    )
+    expect(prepared).toEqual({
+      injectItems: [
+        { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'use the office skill' }] },
+        {
+          type: 'function_call', call_id: id, name: 'skill',
+          arguments: '{"name":"office"}', status: 'completed',
+        },
+        { type: 'function_call_output', call_id: id, output: 'office skill loaded' },
+      ],
+      turnInput: [],
+    })
+  })
+
+  it.each([false, true])('keeps an oversized result with its call across catalog changes (retry: %s)', async retry => {
+    const id = ToolCallId('large-result')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'skill', arguments: '{}' }],
+      source: { provider, model: 'gpt-test', replayState: state },
+    })
+    const output = '文'.repeat(70_000)
+    const result = createToolResultMessage({ callId: id, content: [{ type: 'text', text: output }], isError: false })
+    const prepared = await prepareCodexToolStepRebuild(
+      [user('x'.repeat(220_000)), user('load skill'), call, result, ...(retry ? [user('continue')] : [])],
+      provider, resolveImageUrl, new Map([['skill', 'skill']]),
+    )
+    expect(prepared.injectItems.map(item => item.type)).toEqual([
+      'message', 'message', 'function_call', 'function_call_output',
+    ])
+    expect(prepared.injectItems[1]).toMatchObject({ content: [{ text: 'load skill' }] })
+    expect(prepared.injectItems[2]?.call_id).toBe(id)
+    expect(prepared.injectItems[3]).toEqual({ type: 'function_call_output', call_id: id, output })
+    expect(prepared.turnInput.map(item => item.type === 'text' && item.text)).toEqual(retry ? ['continue'] : [])
+  })
+
+  it('refuses to rebuild a pending tool step without its matching result', async () => {
+    const id = ToolCallId('skill-call')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'skill', arguments: '{}' }],
+      source: { provider, model: 'gpt-test', replayState: { response: state } },
+    })
+    await expect(prepareCodexToolStepRebuild(
+      [user('use the office skill'), call],
+      provider,
+      resolveImageUrl,
+      new Map([['skill', 'skill']]),
+    )).rejects.toThrow(/pending verification/)
   })
 })
 

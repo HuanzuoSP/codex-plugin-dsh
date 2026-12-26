@@ -26,7 +26,13 @@ import {
   type AppServerConnectionObserver,
   type AppServerNotification,
 } from './app-server.ts'
-import { removesOwnBundle, verifyOrRebuildHistory, prepareCodexHistory, type CodexReplayState } from './history.ts'
+import {
+  removesOwnBundle,
+  verifyOrRebuildHistory,
+  prepareCodexHistory,
+  prepareCodexToolStepRebuild,
+  type CodexReplayState,
+} from './history.ts'
 import { TurnStatus } from './diagnostics.ts'
 import { attachmentDataUrl } from './images.ts'
 import {
@@ -189,6 +195,7 @@ interface ActiveCodexTurn {
   readonly deadline: NodeJS.Timeout
   readonly toolCount: number
   readonly status: TurnStatus
+  readonly recoveryOnly: boolean
   readonly seenCalls: Set<string>
   readonly resumed: boolean
   calls: number
@@ -558,11 +565,6 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (active.model !== options.model) {
         throw new Error('codex-plugin-dsh: the model changed while an App Server dynamic tool call was pending')
       }
-      // Continuations can omit the history that originally disambiguated aliases.
-      // Compare original DSH declarations and keep the registered wire mapping.
-      if (active.dshToolSignature !== codexToolSignature(options.tools, new Map())) {
-        throw new Error('codex-plugin-dsh: the DSH tool catalog changed while an App Server dynamic tool call was pending')
-      }
       if (active.systemSignature !== systemSignature(options.system, options.model, this.config.tcp)) {
         throw new Error('codex-plugin-dsh: system instructions or model changed while an App Server dynamic tool call was pending')
       }
@@ -576,22 +578,71 @@ export class CodexAppServerAdapter extends LlmAdapter {
         pending.call.callId,
         active.resolveImageUrl,
       )
-      if (continuation.steerInput.length > 0) {
-        await active.connection.request('turn/steer', {
-          threadId: active.threadId,
-          expectedTurnId: active.turnId,
-          input: continuation.steerInput,
-        }, active.signal)
+      // Continuations can omit the history that originally disambiguated aliases.
+      // Compare original DSH declarations and keep the registered wire mapping.
+      if (active.dshToolSignature !== codexToolSignature(options.tools, new Map())) {
+        // DSH can add tools to the current agent turn, for example when a
+        // skill is loaded. App Server fixes dynamicTools at thread start, so
+        // continue in a fresh thread that declares the updated catalog. Only do
+        // this after DSH produced the matching result: the old thread still
+        // owns the unresolved call and is abandoned instead of being replayed.
+        active.status.reply(continuation.response.success)
+        const previous = active
+        const previousFailures = previous.failures + (continuation.response.success ? 0 : 1)
+        const previousCalls = previous.calls
+        const controller = new AbortController()
+        if (this.starting.has(sessionId)) throw new Error('codex-plugin-dsh: session is already starting')
+        this.starting.set(sessionId, controller)
+        try {
+          const agent = this.ctx.agents.get(options.sessionId)
+          if (agent === undefined) {
+            throw new Error(`codex-plugin-dsh: live DSH agent for session ${JSON.stringify(sessionId)} is unavailable`)
+          }
+          const canonicalMessages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+          const persistedMessages = canonicalMessages.filter(message =>
+            message.role !== 'system' && message.role !== 'developer')
+          const sessionMessages = persistedMessages.length > 0 ? persistedMessages : options.messages
+          await this.closeTurn(previous, 'failed', false)
+          const next = await this.startTurn(
+            options,
+            sessionId,
+            cwd,
+            agent,
+            controller,
+            sessionMessages,
+            active.status,
+            { ...previous.replayState, pendingCallId: pending.call.callId },
+          )
+          next.calls += previousCalls
+          next.failures += previousFailures
+          active = next
+        } catch (error) {
+          const uncertain = error instanceof Error && error.message.includes('pending verification')
+          active.status.end(uncertain ? 'verification-required' : this.lifetime.signal.aborted ? 'disposed'
+            : controller.signal.aborted && controller.signal.reason?.name === 'AbortError' || options.signal?.aborted
+              ? 'cancelled' : 'failed')
+          throw error
+        } finally {
+          this.starting.delete(sessionId)
+        }
+      } else {
+        if (continuation.steerInput.length > 0) {
+          await active.connection.request('turn/steer', {
+            threadId: active.threadId,
+            expectedTurnId: active.turnId,
+            input: continuation.steerInput,
+          }, active.signal)
+        }
+        active.signal.throwIfAborted()
+        options.signal?.throwIfAborted()
+        if (!continuation.response.success) active.failures++
+        pending.response.resolve(continuation.response)
+        active.deadline.refresh()
+        active.status.reply(continuation.response.success)
+        delete active.awaiting
+        active.nextBlockIndex = 0
+        active.finalOutput = false
       }
-      active.signal.throwIfAborted()
-      options.signal?.throwIfAborted()
-      if (!continuation.response.success) active.failures++
-      pending.response.resolve(continuation.response)
-      active.deadline.refresh()
-      active.status.reply(continuation.response.success)
-      delete active.awaiting
-      active.nextBlockIndex = 0
-      active.finalOutput = false
     }
     let keepAlive = false
     let completed = false
@@ -616,6 +667,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
             throw error
           }
           active.seenCalls.add(call.callId)
+          if (active.recoveryOnly) {
+            event.response.resolve({
+              success: false,
+              contentItems: [{ type: 'inputText', text: 'Tools disabled during recovery. Wait for new instructions.' }],
+            })
+            continue
+          }
           if (removesOwnBundle(call.tool, call.arguments)) {
             event.response.resolve({
               success: false,
@@ -780,6 +838,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
     controller: AbortController,
     sessionMessages: GenerateOptions['messages'],
     status: TurnStatus,
+    rebuilding?: CodexReplayState,
   ): Promise<ActiveCodexTurn> {
     const timeout = new AbortController()
     const signal = AbortSignal.any([
@@ -814,16 +873,38 @@ export class CodexAppServerAdapter extends LlmAdapter {
     const requestedSystemSignature = systemSignature(options.system, options.model, this.config.tcp)
     const toolSignature = codexToolSignature(options.tools, names)
     const checkpoint = history.checkpoint
+    if (rebuilding && (!checkpoint || !history.toolOutput ||
+      checkpoint.pendingCallId !== rebuilding.pendingCallId || checkpoint.threadId !== rebuilding.threadId ||
+      checkpoint.turnId !== rebuilding.turnId || checkpoint.toolSignature !== rebuilding.toolSignature)) {
+      throw new Error('codex-plugin-dsh: active call differs from recorded checkpoint, pending verification')
+    }
     if (checkpoint !== undefined && history.toolOutput !== undefined) {
-      // A pending result belongs to the existing thread. Never redirect it to a new one.
+      // Keep the session and model boundaries even when replacing a stale catalog.
       if (checkpoint.sessionId !== sessionId) {
         throw new Error('codex-plugin-dsh: cannot recover a tool result from another DSH session')
       }
       if (checkpoint.systemSignature !== requestedSystemSignature) {
         throw new Error('codex-plugin-dsh: system instructions or model changed during tool result recovery')
       }
-      if (checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature !== toolSignature) {
-        throw new Error('codex-plugin-dsh: tool catalog changed during tool result recovery')
+      const output = history.toolOutput
+      const abortedBash = !output.success && output.name === historyToolNames.get('bash') &&
+        output.contentItems.some(item => item.type === 'inputText' && item.text === 'Error: tool call aborted')
+      if (abortedBash && (rebuilding || checkpoint.toolSignature !== toolSignature)) {
+        throw new Error('codex-plugin-dsh: interrupted Bash call with changed tool catalog, pending verification')
+      }
+      if (rebuilding || checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature !== toolSignature) {
+        if (checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature === undefined) {
+          throw new Error('codex-plugin-dsh: tool catalog changed during tool result recovery')
+        }
+        // The completed DSH call/result pair is still valid, but the old
+        // thread cannot be resumed with the new catalog. Rebuild it from the
+        // canonical transcript rather than rejecting the interrupted turn.
+        history = await prepareCodexToolStepRebuild(
+          sessionMessages,
+          CODEX_APP_SERVER_PROVIDER,
+          resolveImageUrl,
+          historyToolNames,
+        )
       }
     } else if (checkpoint !== undefined && (
       checkpoint.sessionId !== sessionId
@@ -910,12 +991,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
       }, signal)
       const turn = object(turnResult.turn, 'turn/start turn')
       turnId = string(turn.id, 'turn id')
-      status.bind(threadId, turnId, history.toolOutput !== undefined)
+      status.bind(
+        threadId,
+        turnId,
+        history.toolOutput !== undefined,
+        availableTools.size,
+        this.cachedModels?.models.find(item => item.slug === options.model)?.contextWindow,
+      )
       let active!: ActiveCodexTurn
       active = {
         deadline,
         toolCount: availableTools.size,
         status,
+        recoveryOnly: history.recoveryOnly === true,
         seenCalls: new Set(sessionMessages.flatMap(message => message.role === 'assistant'
           ? message.content.flatMap(block => block.type === 'tool-call' ? [String(block.id)] : []) : [])),
         resumed: history.checkpoint !== undefined,
@@ -966,16 +1054,16 @@ export class CodexAppServerAdapter extends LlmAdapter {
     }
   }
 
-  private closeTurn(active: ActiveCodexTurn, cause: CloseCause): Promise<void> {
+  private closeTurn(active: ActiveCodexTurn, cause: CloseCause, finalize = true): Promise<void> {
     if (active.closing !== undefined) return active.closing
     // Install the latch before abort listeners or diagnostics can re-enter cleanup.
     const closing = Promise.withResolvers<void>()
     active.closing = closing.promise
-    void this.finishCloseTurn(active, cause).then(closing.resolve, closing.reject)
+    void this.finishCloseTurn(active, cause, finalize).then(closing.resolve, closing.reject)
     return closing.promise
   }
 
-  private async finishCloseTurn(active: ActiveCodexTurn, cause: CloseCause): Promise<void> {
+  private async finishCloseTurn(active: ActiveCodexTurn, cause: CloseCause, finalize = true): Promise<void> {
     if (this.activeTurns.get(active.sessionId) === active) this.activeTurns.delete(active.sessionId)
     active.signal.removeEventListener('abort', active.onAbort)
     const pending = active.awaiting !== undefined
@@ -986,15 +1074,17 @@ export class CodexAppServerAdapter extends LlmAdapter {
     const closing = active.connection.close()
     active.controller.abort(closed)
     active.events.fail(closed)
-    active.status.end(cause)
-    if (toolDiagnostics.hasSubscribers) {
-      const outcome = cause !== 'completed' ? cause
-        : active.failures ? 'tool-error' : active.calls ? 'called' : active.toolCount ? 'no-call' : 'empty-catalog'
-      toolDiagnostics.publish({
-        threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
-        catalog: active.replayState.toolSignature, count: active.toolCount,
-        ...active.status.snapshot(), failures: active.failures, pending, outcome,
-      })
+    if (finalize) {
+      active.status.end(cause)
+      if (toolDiagnostics.hasSubscribers) {
+        const outcome = cause !== 'completed' ? cause
+          : active.failures ? 'tool-error' : active.calls ? 'called' : active.toolCount ? 'no-call' : 'empty-catalog'
+        toolDiagnostics.publish({
+          threadId: active.threadId, turnId: active.turnId, resumed: active.resumed,
+          catalog: active.replayState.toolSignature, count: active.toolCount,
+          ...active.status.snapshot(), failures: active.failures, pending, outcome,
+        })
+      }
     }
     await closing
   }
