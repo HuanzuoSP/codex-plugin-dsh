@@ -119,12 +119,18 @@ function isCurrentTurnInput(message: RequestMessage): boolean {
 /** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
 export function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void {
   const { checkpoint, toolOutput } = history
-  const fail = new Error('codex-plugin-dsh: tool receipt pending verification, refusing automatic replay')
+  // Only static reason codes may cross the diagnostics boundary.
+  const fail = (reason: string) => new Error(
+    'codex-plugin-dsh: tool receipt pending verification, refusing automatic replay [' + reason +
+    ']. Verify the operation externally before retrying. Cancellation does not prove it never ran.',
+  )
   const record = thread as { id?: unknown; turns?: unknown } | null
-  if (!checkpoint?.pendingCallId || !toolOutput || record?.id !== checkpoint.threadId ||
-    !Array.isArray(record.turns)) throw fail
+  if (!checkpoint?.pendingCallId || !toolOutput) throw fail('missing-checkpoint-or-output')
+  if (!record || record.id !== checkpoint.threadId) throw fail('thread-mismatch')
+  if (!Array.isArray(record.turns)) throw fail('missing-turns')
   const index = record.turns.findIndex(t => t?.id === checkpoint.turnId)
-  if (index < 0 || record.turns.some(t => !Array.isArray(t?.items))) throw fail
+  if (index < 0) throw fail('missing-turn')
+  if (record.turns.some(t => !Array.isArray(t?.items))) throw fail('invalid-turn-items')
   const turn = record.turns[index]
   // A failed pre-turn compaction can leave empty retry turns on disk.
   // Never look past user input, tool activity or any other terminal state.
@@ -138,17 +144,22 @@ export function assertRecordedToolResult(history: PreparedCodexHistory, thread: 
     if (!compactFailure(turn) ||
       tail.some(t => typeof t.id !== 'string' || !t.id || t.id === checkpoint.turnId ||
         t.items.length !== 0 || !(compactFailure(t) || (t.status === 'interrupted' && t.error === null))) ||
-      new Set(tail.map(t => t.id)).size !== tail.length) throw fail
+      new Set(tail.map(t => t.id)).size !== tail.length) throw fail('unexpected-later-turn')
   }
   const matches = record.turns.flatMap(t => t.items).filter(item => item?.id === checkpoint.pendingCallId)
   const item = matches[0]
+  if (!matches.length) throw fail('missing-call')
+  if (matches.length !== 1) throw fail('duplicate-call')
+  if (!turn.items.includes(item)) throw fail('wrong-turn')
+  if (item.type !== 'dynamicToolCall') throw fail('call-type-mismatch')
+  if (item.namespace !== 'dsh') throw fail('namespace-mismatch')
+  if (item.tool !== toolOutput.name) throw fail('tool-mismatch')
+  if (!isDeepStrictEqual(item.arguments, toolOutput.arguments)) throw fail('arguments-mismatch')
+  if (item.status !== (toolOutput.success ? 'completed' : 'failed')) throw fail('status-mismatch')
+  if (item.success !== toolOutput.success) throw fail('success-mismatch')
   // Interrupted requests can also leave failed, empty cancellation records.
-  if (matches.length !== 1 || !turn.items.includes(item) || item.type !== 'dynamicToolCall' ||
-    item.namespace !== 'dsh' || item.tool !== toolOutput.name ||
-    !isDeepStrictEqual(item.arguments, toolOutput.arguments) ||
-    item.status !== (toolOutput.success ? 'completed' : 'failed') || item.success !== toolOutput.success ||
-    (!item.success && toolOutput.contentItems.length === 0) ||
-    !isDeepStrictEqual(item.contentItems, toolOutput.contentItems)) throw fail
+  if (!item.success && toolOutput.contentItems.length === 0) throw fail('empty-failure')
+  if (!isDeepStrictEqual(item.contentItems, toolOutput.contentItems)) throw fail('content-mismatch')
 }
 
 async function inputContent(

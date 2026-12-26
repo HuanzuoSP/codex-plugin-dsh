@@ -126,6 +126,15 @@ describe('prepareCodexHistory', () => {
       status: 'completed', contentItems: [{ type: 'inputText', text: 'saved' }], success: true }
     const turn = { id: state.turnId, items: [item] }
     const thread = { id: state.threadId, turns: [turn] }
+    const prepared = await prepare([call, result])
+    const check = (items: unknown[]) => assertRecordedToolResult(prepared, {
+      ...thread, turns: [{ ...turn, items }],
+    })
+    // Cancellation can leave only the outer exec in the rollout.
+    expect(() => check([{ type: 'customToolCall', id: 'outer', name: 'exec' }])).toThrow('[missing-call]')
+    expect(() => check([item, item])).toThrow('[duplicate-call]')
+    expect(() => check([{ ...item, arguments: { q: 'private-input' } }])).toThrow('[arguments-mismatch]')
+    expect(() => check([{ ...item, contentItems: [] }])).toThrow('[content-mismatch]')
     for (const tail of [[], [user('continue')]]) {
       await expect(prepare([call, ...tail])).rejects.toThrow(/unknown tool outcome/)
       await expect(prepare([call, result, ...tail], true)).rejects.toThrow(/pending tool checkpoint/)
