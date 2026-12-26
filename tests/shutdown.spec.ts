@@ -106,6 +106,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
         status: 'completed', success: true, contentItems: [{ type: 'inputText', text }],
       }] }]
     },
+    setRecordedTurns: (turns: unknown[]) => { recordedTurns = turns },
     setSessionMessages: (messages: readonly Message[]) => { sessionMessages = messages },
   }
 }
@@ -790,6 +791,66 @@ it.each(['same', 'session', 'catalog', 'thread', 'wrong-id', 'missing', 'unbound
   }
 })
 
+it('rebuilds from canonical history when a verified receipt has a later Codex turn', async () => {
+  const f = fixture('lookup')
+  try {
+    const tool = { name: 'lookup', description: 'lookup', parameters: { type: 'object', properties: {} } }
+    const callId = ToolCallId('lookup-call')
+    const state = {
+      kind: 'codex-app-server', version: 1, threadId: 't', turnId: 'current-turn',
+      sessionId: String(f.sessionId), toolSignature: codexToolSignature([tool]),
+      systemSignature: '["test","test"]', toolPolicyVersion: 1, pendingCallId: callId,
+    }
+    const toolCall = createAssistantMessage({
+      content: [{ type: 'tool-call', id: callId, name: 'lookup', arguments: '{"key":"value"}' }],
+      source: { provider: CODEX_APP_SERVER_PROVIDER, model: 'test', replayState: { response: state } },
+    })
+    const toolResult = createToolResultMessage({
+      callId, content: [{ type: 'text', text: 'persisted result' }], isError: false,
+    })
+    const next = createUserMessage({
+      source: { kind: 'user' }, content: [{ type: 'text', text: 'next request' }],
+    })
+    f.setSessionMessages([
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'lookup this' }] }),
+      toolCall,
+      toolResult,
+      next,
+    ])
+    f.setRecordedTurns([
+      {
+        id: 'current-turn', status: 'interrupted', error: null,
+        items: [{
+          type: 'dynamicToolCall', namespace: 'dsh', tool: 'lookup', id: callId, arguments: { key: 'value' },
+          status: 'completed', success: true, contentItems: [{ type: 'inputText', text: 'persisted result' }],
+        }],
+      },
+      { id: 'later-turn', status: 'interrupted', error: null, items: [{ type: 'userMessage', id: 'later-user' }] },
+    ])
+    await f.start(true)
+    const frames = f.write.mock.calls
+      .flatMap(([data]) => {
+        try {
+          return [JSON.parse(String(data)) as { method?: string; params?: Record<string, unknown> }]
+        } catch {
+          return []
+        }
+      })
+    expect(frames.map(frame => frame.method).filter(method => /^(thread\/|turn\/start)/.test(method ?? '')))
+      .toEqual(['thread/resume', 'thread/start', 'thread/inject_items', 'turn/start'])
+    expect(frames.find(frame => frame.method === 'thread/inject_items')?.params?.items).toMatchObject([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'lookup this' }] },
+      { type: 'function_call', call_id: callId, name: 'lookup', arguments: '{"key":"value"}' },
+      { type: 'function_call_output', call_id: callId, output: 'persisted result' },
+    ])
+    expect(frames.find(frame => frame.method === 'turn/start')?.params).toMatchObject({
+      input: [{ type: 'text', text: 'next request', text_elements: [] }],
+    })
+  } finally {
+    await f.cleanup()
+  }
+})
+
 it('stops a child during initialization even when the output write is blocked', async () => {
   const f = fixture()
   const started = Promise.withResolvers<void>()
@@ -896,6 +957,39 @@ it('keeps status scoped to the owning session and omits credentials, private pat
     for (const value of [secret, process.cwd(), 'secret reply', 'cancel']) {
       expect(f.adapter.diagnosticReport(f.session)).not.toContain(value)
     }
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('denies a new computer action during recovery of an interrupted multi-step call', async () => {
+  const name = 'cua_run_code'
+  const f = fixture(name)
+  try {
+    const id = ToolCallId('partial-action')
+    const tool = { name, description: name, parameters: { type: 'object', properties: {} } }
+    const state = {
+      kind: 'codex-app-server', version: 1, threadId: 't', turnId: 'interrupted',
+      sessionId: String(f.sessionId), toolSignature: codexToolSignature([tool]),
+      systemSignature: '["test","test"]', toolPolicyVersion: 1, pendingCallId: id,
+    }
+    f.setSessionMessages([
+      createAssistantMessage({
+        content: [{ type: 'tool-call', id, name, arguments: '{}' }],
+        source: { provider: CODEX_APP_SERVER_PROVIDER, model: 'test', replayState: { response: state } },
+      }),
+      createToolResultMessage({ callId: id, isError: true, content: [
+        { type: 'text', text: 'Error: tool call aborted: execution canceled; retained variables were preserved' },
+      ] }),
+      createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'continue' }] }),
+    ])
+    f.setRecordedTurns([{ id: 'interrupted', items: [] }])
+    f.stdin.on('data', chunk => {
+      const frame = JSON.parse(String(chunk))
+      if (frame.id === 1 && frame.result?.success === false) f.finishReply()
+    })
+    await f.start(true, undefined, 'stop')
+    expect(f.write.mock.calls.some(([data]) => String(data).includes('Tools disabled during recovery'))).toBe(true)
   } finally {
     await f.cleanup()
   }

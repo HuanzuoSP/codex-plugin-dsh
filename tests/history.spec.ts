@@ -230,6 +230,68 @@ describe('prepareCodexHistory', () => {
     }
   })
 
+  it('rebuilds from canonical history when a verified receipt has a later Codex turn', async () => {
+    const id = ToolCallId('lookup-after-cancel')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'lookup', arguments: '{"q":"x"}' }],
+      source: { provider, model: 'gpt-test', replayState: { response: state } },
+    })
+    const result = createToolResultMessage({
+      callId: id, content: [{ type: 'text', text: 'saved result' }], isError: false,
+    })
+    const messages = [user('first request'), call, result, user('next request')]
+    const names = new Map([['lookup', 'lookup']])
+    const history = await prepareCodexHistory(messages, provider, resolveImageUrl, false, names)
+    const item = {
+      id, type: 'dynamicToolCall', namespace: 'dsh', tool: 'lookup', arguments: { q: 'x' },
+      status: 'completed', success: true, contentItems: [{ type: 'inputText', text: 'saved result' }],
+    }
+    const thread = {
+      id: state.threadId,
+      turns: [
+        { id: state.turnId, items: [item] },
+        { id: 'later-turn', items: [{ type: 'userMessage', id: 'later-user' }] },
+      ],
+    }
+    expect(() => assertRecordedToolResult(history, thread)).toThrow('[unexpected-later-turn]')
+    for (const later of [
+      { id: state.turnId, items: [] },
+      { id: '', items: [] },
+      { id: 'retry', items: [{ type: 'dynamicToolCall', id: 'another-call' }] },
+      { id: 'retry', items: [{ type: 'unknown' }] },
+    ]) {
+      await expect(verifyOrRebuildHistory(
+        history, { ...thread, turns: [thread.turns[0], later] }, messages, resolveImageUrl, names, provider,
+      )).rejects.toThrow(/pending verification/)
+    }
+    const rebuilt = await verifyOrRebuildHistory(
+      history, thread, messages, resolveImageUrl, names, provider,
+    )
+    expect(rebuilt.checkpoint).toBeUndefined()
+    expect(rebuilt.toolOutput).toBeUndefined()
+    expect(rebuilt.injectItems).toEqual([
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'first request' }] },
+      {
+        type: 'function_call', call_id: id, name: 'lookup',
+        arguments: '{"q":"x"}', status: 'completed',
+      },
+      { type: 'function_call_output', call_id: id, output: 'saved result' },
+    ])
+    expect(rebuilt.turnInput).toEqual([{ type: 'text', text: 'next request', text_elements: [] }])
+
+    const mismatched = {
+      ...thread,
+      turns: [
+        { ...thread.turns[0], items: [{ ...item, contentItems: [{ type: 'inputText', text: 'other' }] }] },
+        thread.turns[1],
+      ],
+    }
+    await expect(verifyOrRebuildHistory(
+      history, mismatched, messages, resolveImageUrl, names, provider,
+    )).rejects.toThrow('[content-mismatch]')
+  })
+
   it('rejects stale, duplicated and inconsistently attributed tool results', async () => {
     const completed = createAssistantMessage({
       content: [{ type: 'text', text: 'answer' }],
@@ -533,4 +595,65 @@ it('bounds rebuilt branch history without changing the current input', async () 
   expect(JSON.stringify(replay.injectItems)).toContain('recent question')
   expect(JSON.stringify(replay.injectItems)).toContain('recent answer')
   expect(replay.turnInput).toEqual([{ type: 'text', text: 'next', text_elements: [] }])
+})
+
+describe('recovery from a durable DSH result without a Codex receipt', () => {
+  const id = ToolCallId('durable')
+  const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+  const reminder = createUserMessage({ source: { kind: 'user-approval' }, content: [{ type: 'text', text: 'context' }] })
+  const interrupted = 'Error: tool call aborted: execution canceled; retained variables were preserved'
+  async function recover(text: string, isError: boolean, tail: Message[], items: unknown[] = []) {
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'cua_run_code', arguments: '{}' }],
+      source: { provider, model: 'test', replayState: state },
+    })
+    const result = createToolResultMessage({ callId: id, content: [{ type: 'text', text }], isError })
+    const messages = [user('run'), call, result, ...tail]
+    const names = new Map([['cua_run_code', 'cua_run_code']])
+    const history = await prepareCodexHistory(messages, provider, resolveImageUrl, false, names)
+    return verifyOrRebuildHistory(history, { id: state.threadId, turns: [{ id: state.turnId, items }] },
+      messages, resolveImageUrl, names)
+  }
+  it('imports a successful result exactly once on human input', async () => {
+    const r = await recover('saved', false, [user('next'), reminder])
+    expect(r.toolOutput).toBeUndefined()
+    expect(r.checkpoint).toBeUndefined()
+    expect(r.injectItems.filter(i => i.call_id === id)).toEqual([
+      expect.objectContaining({ type: 'function_call' }),
+      { type: 'function_call_output', call_id: id, output: 'saved' },
+    ])
+    expect(r.turnInput).toHaveLength(2)
+  })
+  it('preserves an ordinary failure as a failure', async () => {
+    const r = await recover('invalid arguments', true, [user('explain')])
+    expect(r.injectItems.at(-1)?.output).toContain('invalid arguments')
+    expect(r.injectItems.at(-1)?.output).toMatch(/failed/i)
+  })
+  it('blocks tools after partial execution and discards retry prompts', async () => {
+    const r = await recover(interrupted, true, [user('repeat everything'), reminder])
+    expect(r.recoveryOnly).toBe(true)
+    expect(JSON.stringify(r.turnInput)).not.toContain('repeat everything')
+    expect(JSON.stringify(r.turnInput)).toContain('interrupted')
+  })
+  it('rejects missing input, empty failures and conflicting receipts', async () => {
+    for (const tail of [[], [reminder], [user(' '), reminder]]) {
+      await expect(recover('saved', false, tail)).rejects.toThrow('[missing-call]')
+    }
+    await expect(recover('', true, [user('next')])).rejects.toThrow(/pending verification/)
+    await expect(recover('saved', false, [user('next')], [{ id, type: 'other' }])).rejects.toThrow('[call-type-mismatch]')
+  })
+})
+
+it('requires human input after a recovery-only acknowledgement even when rebuilding', async () => {
+  const acknowledgement = createAssistantMessage({
+    content: [{ type: 'text', text: 'interrupted' }],
+    source: { provider, model: 'test', replayState: { ...checkpoint(), recoveryOnly: true } },
+  })
+  const notice = createUserMessage({ source: { kind: 'user-approval' }, content: [{ type: 'text', text: 'update' }] })
+  for (const rebuild of [false, true]) {
+    await expect(prepareCodexHistory([acknowledgement, notice], provider, resolveImageUrl, rebuild))
+      .rejects.toThrow(/waiting for new user instructions/)
+    await expect(prepareCodexHistory([acknowledgement, user('inspect'), notice], provider, resolveImageUrl, rebuild))
+      .resolves.toMatchObject({ turnInput: [{ text: 'inspect' }, { text: 'update' }] })
+  }
 })

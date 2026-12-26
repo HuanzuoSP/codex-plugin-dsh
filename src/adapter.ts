@@ -886,12 +886,6 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (checkpoint.systemSignature !== requestedSystemSignature) {
         throw new Error('codex-plugin-dsh: system instructions or model changed during tool result recovery')
       }
-      const output = history.toolOutput
-      const abortedBash = !output.success && output.name === historyToolNames.get('bash') &&
-        output.contentItems.some(item => item.type === 'inputText' && item.text === 'Error: tool call aborted')
-      if (abortedBash && (rebuilding || checkpoint.toolSignature !== toolSignature)) {
-        throw new Error('codex-plugin-dsh: interrupted Bash call with changed tool catalog, pending verification')
-      }
       if (rebuilding || checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature !== toolSignature) {
         if (checkpoint.toolPolicyVersion !== 1 || checkpoint.toolSignature === undefined) {
           throw new Error('codex-plugin-dsh: tool catalog changed during tool result recovery')
@@ -963,7 +957,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         // Anonymous turn/start.toolOutput cannot prove which call would receive it.
         if (history.toolOutput !== undefined) {
-          history = await verifyOrRebuildHistory(history, resumed.thread, sessionMessages, resolveImageUrl, historyToolNames)
+          history = await verifyOrRebuildHistory(
+            history, resumed.thread, sessionMessages, resolveImageUrl, historyToolNames, CODEX_APP_SERVER_PROVIDER,
+          )
         }
       }
       if (history.checkpoint === undefined) {
@@ -1022,6 +1018,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         replayState: {
           kind: 'codex-app-server',
           version: 1,
+          ...history.recoveryOnly ? { recoveryOnly: true } : {},
           threadId,
           turnId,
           sessionId,

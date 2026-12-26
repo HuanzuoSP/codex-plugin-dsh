@@ -46,7 +46,9 @@ App Server agent-message notifications become DSH streaming text or reasoning bl
 
 The adapter starts the `turnTimeoutMs` timer during setup and renews it after each matched tool reply. Streaming tokens and unrelated notifications do not reset it. Expiration reports `TIMEOUT`. A terminal context overflow retains its original error while the adapter waits up to one second for the corresponding turn completion so the server can persist the failure.
 
-On recovery, a tool receipt must match its checkpoint and the stored dynamic call. The adapter can look past empty retries only if the checkpointed turn failed during remote compaction with `contextWindowExceeded`. Every later turn must have a distinct ID and contain no items. It must either report the same compaction failure or be interrupted with a null error. Any intervening content blocks this recovery. The plugin never increases the model window.
+If Codex lacks the pending call, require a correlated DSH call/result pair and fresh human input before rebuilding. A successful result becomes history. Explicit failures carry a failure label. Cancellations, partial execution and timeouts can leave side effects. Recovery drops the interrupted step and retry prompts from model input, blocks dynamic tools for the acknowledgement turn and waits for new human input. Interrupted Bash calls additionally require the exact acknowledgement `跳过中断命令`. The original DSH log remains intact. Conflicting receipts and unknown outcomes stop recovery.
+
+On recovery, a tool receipt must match its checkpoint and the stored dynamic call. The adapter can look past empty retries only if the checkpointed turn failed during remote compaction with `contextWindowExceeded`. For direct resume, each later turn must be empty and report the same compaction failure or an interruption with a null error. If retries contain only user messages or those empty turns, a verified successful receipt and fresh DSH user input allow rebuilding a separate thread. Duplicate turn IDs, later tool activity and unknown items block this recovery. The plugin never increases the model window.
 
 ## DSH tool-loop bridge
 

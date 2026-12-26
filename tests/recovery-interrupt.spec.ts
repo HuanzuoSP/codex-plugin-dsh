@@ -164,11 +164,11 @@ stream_max_retries = 0
     }
     const restarted = adapter()
     try {
-      if (scenario === 'recorded' || compact) {
+      if (['recorded', 'compact', 'receipt', 'revoked'].includes(scenario)) {
         expect((await run(restarted, true)).finish.kind).toBe('stop')
-        expect(receipts).toEqual(compact ? [0, 1] : [0, 1, 1])
+        expect(receipts).toEqual(compact ? [0, 1] : scenario === 'recorded' ? [0, 1, 1] : [0, 1])
       } else {
-        const reason = scenario === 'session' ? /session/ : scenario === 'revoked' ? /catalog/ : /pending verification/
+        const reason = scenario === 'session' ? /session/ : /pending verification/
         await expect(run(restarted, true)).rejects.toThrow(reason)
         expect(receipts).toEqual([0])
       }

@@ -15,6 +15,7 @@ export interface CodexReplayState {
   readonly systemSignature?: string
   /** DSH tool catalog persisted by the App Server thread, absent on older plugin checkpoints. */
   readonly toolPolicyVersion?: 1
+  readonly recoveryOnly?: boolean
   readonly pendingCallId?: string
   readonly toolSignature?: string
 }
@@ -64,6 +65,7 @@ function replayState(value: unknown): CodexReplayState | undefined {
     kind: 'codex-app-server',
     version: 1,
     threadId: candidate.threadId,
+    ...candidate.recoveryOnly === true ? { recoveryOnly: true } : {},
     ...candidate.toolPolicyVersion === 1 ? { toolPolicyVersion: 1 as const } : {},
     ...typeof candidate.pendingCallId === 'string' ? { pendingCallId: candidate.pendingCallId } : {},
     turnId: candidate.turnId,
@@ -118,10 +120,34 @@ function isCurrentTurnInput(message: RequestMessage): boolean {
 }
 
 class MissingCallError extends Error {}
+class VerifiedRetryError extends Error {}
 
 export function removesOwnBundle(name: string, args: unknown): boolean {
   const command = args as { action?: unknown; target?: unknown } | null
   return name === 'plugin_manager' && command?.action === 'remove_bundle' && command.target === 'codex-plugin-dsh'
+}
+
+/** A cancellation can follow successful subcalls. Never infer rollback. */
+function receiptOutcome(success: boolean, text: string): 'success' | 'failure' | 'interrupted' | 'unknown' {
+  text = text.trim()
+  if (/^(?:error:\s*)?(?:tool call aborted|execution cancell?ed|operation aborted)\b/i.test(text)) {
+    return success ? 'unknown' : 'interrupted'
+  }
+  if (success) return 'success'
+  if (!text) return 'unknown'
+  return /\b(?:aborted|cancelled|canceled|interrupted|timeout|timed out|partial(?:ly)?)\b|取消|中断|超时|部分执行/i.test(text)
+    ? 'interrupted' : 'failure'
+}
+
+function humanInput(message: RequestMessage): boolean {
+  return message.role === 'user' && message.source?.kind === 'user' &&
+    message.content.some(block => block.type === 'image' || (block.type === 'text' && !!block.text.trim()))
+}
+
+function explicitBashSkip(messages: readonly RequestMessage[]): boolean {
+  const last = messages.findLast(m => m.role === 'user' && m.source?.kind === 'user')
+  const block = last?.content[0]
+  return last?.content.length === 1 && block?.type === 'text' && block.text.trim() === '跳过中断命令'
 }
 
 /** Detach narrowly identified interruptions on fresh input. Never answer a pending RPC. */
@@ -131,38 +157,37 @@ export async function verifyOrRebuildHistory(
   messages: readonly RequestMessage[],
   resolveImageUrl: CodexImageUrlResolver,
   names: ReadonlyMap<string, string>,
+  provider = 'codex-app-server',
 ): Promise<PreparedCodexHistory> {
+  const output = history.toolOutput
+  const outcome = output && receiptOutcome(output.success,
+    output.contentItems.filter(item => item.type === 'inputText').map(item => item.text).join('\n'))
   try {
     assertRecordedToolResult(history, thread)
+    if (outcome === 'interrupted' || outcome === 'unknown') {
+      return prepareCodexToolStepRebuild(messages, provider, resolveImageUrl, names)
+    }
     return history
   } catch (error) {
-    const output = history.toolOutput
-    const item = output?.contentItems[0]
-    if (!(error instanceof MissingCallError) || !output || !history.turnInput.length ||
-      output.contentItems.length !== 1 || item?.type !== 'inputText') throw error
+    if (!(error instanceof MissingCallError || error instanceof VerifiedRetryError) ||
+      !output || !history.turnInput.length) throw error
     const index = messages.findIndex(m => m.role === 'tool' && m.toolCallId === history.checkpoint?.pendingCallId)
     // DSH appends time and workspace context after the human message.
-    if (index < 1 || !messages.slice(index + 1).some(message =>
-      message.role === 'user' && message.source?.kind === 'user' &&
-      message.content.some(block => block.type === 'image' || (block.type === 'text' && block.text.trim())))) throw error
+    if (index < 1 || !messages.slice(index + 1).some(humanInput)) throw error
     const step = messages[index - 1]
-    if (!output.success && output.name === names.get('bash') && item.text === 'Error: tool call aborted' &&
-      step?.role === 'assistant' && step.content.some(block => block.type === 'tool-call' &&
-        block.name === 'bash' && block.id === history.checkpoint?.pendingCallId)) {
-      // Never promote previous retry prompts or context reminders to recovery consent.
-      const last = messages.slice(index + 1).reverse().find(m => m.role === 'user' && m.source?.kind === 'user')
-      const block = last?.content[0]
-      if (last?.content.length !== 1 || block?.type !== 'text' || block.text.trim() !== '跳过中断命令') {
+    if (outcome === 'unknown') throw error
+    const skipBash = explicitBashSkip(messages.slice(index + 1))
+    if (output.name === names.get('bash') && !output.success) {
+      if (outcome === 'interrupted' && !skipBash) {
         throw new Error(error.message + ' To recover without executing tools, send exactly: 跳过中断命令')
       }
-      return {
-        recoveryOnly: true,
-        injectItems: boundedReplay(await responseItems(messages.slice(0, index - 1), resolveImageUrl, names)),
-        turnInput: [{ type: 'text', text_elements: [], text:
-          '跳过中断命令。DSH reported an aborted Bash call. Its effects are unknown. Never retry it automatically. Only acknowledge recovery and wait for new instructions.' }],
-      }
+      if (skipBash && outcome !== 'interrupted') throw error
     }
-    if (!output.success || output.name !== names.get('plugin_manager')) throw error
+    if (output.name !== names.get('plugin_manager')) {
+      return prepareCodexToolStepRebuild(messages, provider, resolveImageUrl, names)
+    }
+    const item = output.contentItems[0]
+    if (!output.success || output.contentItems.length !== 1 || item?.type !== 'inputText') throw error
     if (step?.role !== 'assistant' || !step.content.some(block =>
       block.type === 'tool-call' && removesOwnBundle(block.name, output.arguments))) throw error
     let receipt
@@ -197,22 +222,33 @@ export function assertRecordedToolResult(history: PreparedCodexHistory, thread: 
   if (index < 0) throw fail('missing-turn')
   if (record.turns.some(t => !Array.isArray(t?.items))) throw fail('invalid-turn-items')
   const turn = record.turns[index]
-  // A failed pre-turn compaction can leave empty retry turns on disk.
-  // Never look past user input, tool activity or any other terminal state.
+  // A retry containing user input cannot resume directly. Validate the
+  // receipt below before signalling that a separate thread is safe.
+  let rebuild = false
   if (index !== record.turns.length - 1) {
     const tail = record.turns.slice(index + 1)
+    const ids = record.turns.map(t => t.id)
+    if (ids.some(id => typeof id !== 'string' || !id.trim()) || new Set(ids).size !== ids.length) {
+      throw fail('unexpected-later-turn')
+    }
     const compactFailure = (value: unknown): boolean => {
       const row = value as { status?: unknown; error?: { codexErrorInfo?: unknown; message?: unknown } }
       return row.status === 'failed' && row.error?.codexErrorInfo === 'contextWindowExceeded' &&
         typeof row.error.message === 'string' && row.error.message.startsWith('Error running remote compact task:')
     }
-    if (!compactFailure(turn) ||
-      tail.some(t => typeof t.id !== 'string' || !t.id || t.id === checkpoint.turnId ||
-        t.items.length !== 0 || !(compactFailure(t) || (t.status === 'interrupted' && t.error === null))) ||
-      new Set(tail.map(t => t.id)).size !== tail.length) throw fail('unexpected-later-turn')
+    const emptyRetry = (t: typeof turn) => t.items.length === 0 &&
+      (compactFailure(t) || (t.status === 'interrupted' && t.error === null))
+    if (!compactFailure(turn) || !tail.every(emptyRetry)) {
+      if (!tail.every(t => emptyRetry(t) || (t.items.length > 0 &&
+        t.items.every((entry: { type?: unknown } | null) => entry?.type === 'userMessage')))) {
+        throw fail('unexpected-later-turn')
+      }
+      rebuild = true
+    }
   }
   const matches = record.turns.flatMap(t => t.items).filter(item => item?.id === checkpoint.pendingCallId)
   const item = matches[0]
+  if (!matches.length && rebuild) throw fail('missing-call')
   if (!matches.length) throw new MissingCallError(fail('missing-call').message)
   if (matches.length !== 1) throw fail('duplicate-call')
   if (!turn.items.includes(item)) throw fail('wrong-turn')
@@ -225,6 +261,7 @@ export function assertRecordedToolResult(history: PreparedCodexHistory, thread: 
   // Interrupted requests can also leave failed, empty cancellation records.
   if (!item.success && toolOutput.contentItems.length === 0) throw fail('empty-failure')
   if (!isDeepStrictEqual(item.contentItems, toolOutput.contentItems)) throw fail('content-mismatch')
+  if (rebuild) throw new VerifiedRetryError(fail('unexpected-later-turn').message)
 }
 
 async function inputContent(
@@ -360,6 +397,9 @@ export async function prepareCodexHistory(
   codexToolNames?: ReadonlyMap<string, string>,
 ): Promise<PreparedCodexHistory> {
   const latest = latestCheckpoint(messages, provider)
+  if (latest?.state.recoveryOnly && !messages.slice(latest.pendingStart).some(humanInput)) {
+    throw new Error('codex-plugin-dsh: recovery complete, waiting for new user instructions')
+  }
   const checkpoint = ignoreCheckpoint ? undefined : latest
   if (ignoreCheckpoint && latest?.state.pendingCallId !== undefined) {
     throw new Error('codex-plugin-dsh: cannot rebuild a pending tool checkpoint')
@@ -480,15 +520,44 @@ export async function prepareCodexToolStepRebuild(
   }
   let inputStart = messages.length
   while (inputStart > latest.pendingStart + 2 && isCurrentTurnInput(messages[inputStart - 1]!)) inputStart--
+  const outcome = receiptOutcome(result.isError !== true,
+    result.content.filter(block => block.type === 'text').map(block => block.text).join('\n'))
+  if (outcome === 'unknown') throw new Error('codex-plugin-dsh: unknown tool outcome, pending verification')
+  if (outcome === 'interrupted') {
+    if (call.name === 'bash' && !explicitBashSkip(tail)) {
+      throw new Error('codex-plugin-dsh: interrupted Bash call, pending verification. Send exactly: 跳过中断命令')
+    }
+    if (!tail.some(humanInput)) {
+      throw new Error('codex-plugin-dsh: interrupted tool call, pending verification')
+    }
+    // Drop retry prompts and executable arguments. The original DSH log stays intact.
+    const prior = messages.slice(0, latest.pendingStart).filter(message => message.role !== 'developer')
+    return {
+      recoveryOnly: true,
+      injectItems: boundedReplay(await responseItems(prior, resolveImageUrl, codexToolNames)),
+      turnInput: [{ type: 'text', text_elements: [], text:
+        'DSH reported an interrupted tool call (' + call.name + '). Some operations may already have taken effect. ' +
+        'Do not repeat them. Explain the interruption, ask the user to verify the outcome and wait for fresh instructions.' }],
+    }
+  }
   // Bound older history only. The latest step is the input that wakes the
   // replacement thread and must survive as a complete call/result pair.
   const prior = messages.slice(0, latest.pendingStart).filter(message => message.role !== 'developer')
   const completed = messages.slice(latest.pendingStart, inputStart).filter(message => message.role !== 'developer')
   const current = messages.slice(inputStart)
+  const pair = await responseItems(completed, resolveImageUrl, codexToolNames)
+  // Responses function_call_output has no separate DSH isError field.
+  if (outcome === 'failure') {
+    const receipt = pair.find(item => item.type === 'function_call_output' && item.call_id === id)
+    if (!receipt) throw new Error('codex-plugin-dsh: missing tool output, pending verification')
+    const label = 'DSH tool failed. Do not repeat automatically. '
+    receipt.output = Array.isArray(receipt.output)
+      ? [{ type: 'input_text', text: label }, ...receipt.output] : label + String(receipt.output)
+  }
   return {
     injectItems: [
       ...boundedReplay(await responseItems(prior, resolveImageUrl, codexToolNames)),
-      ...await responseItems(completed, resolveImageUrl, codexToolNames),
+      ...pair,
     ],
     turnInput: await currentTurnInput(current, resolveImageUrl),
   }

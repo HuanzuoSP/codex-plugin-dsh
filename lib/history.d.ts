@@ -12,6 +12,7 @@ export interface CodexReplayState {
     readonly systemSignature?: string;
     /** DSH tool catalog persisted by the App Server thread, absent on older plugin checkpoints. */
     readonly toolPolicyVersion?: 1;
+    readonly recoveryOnly?: boolean;
     readonly pendingCallId?: string;
     readonly toolSignature?: string;
 }
@@ -42,7 +43,7 @@ export interface PreparedCodexHistory {
 }
 export declare function removesOwnBundle(name: string, args: unknown): boolean;
 /** Detach narrowly identified interruptions on fresh input. Never answer a pending RPC. */
-export declare function verifyOrRebuildHistory(history: PreparedCodexHistory, thread: unknown, messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, names: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;
+export declare function verifyOrRebuildHistory(history: PreparedCodexHistory, thread: unknown, messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, names: ReadonlyMap<string, string>, provider?: string): Promise<PreparedCodexHistory>;
 /** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
 export declare function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void;
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
