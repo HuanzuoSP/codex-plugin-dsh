@@ -39,6 +39,10 @@ export interface PreparedCodexHistory {
         readonly arguments: unknown;
     };
 }
+export declare function removesOwnBundle(name: string, args: unknown): boolean;
+/** A provider can disappear before its own successful uninstall reaches Codex.
+ * Only import this as completed history on fresh user input, never answer a pending RPC. */
+export declare function verifyOrRebuildHistory(history: PreparedCodexHistory, thread: unknown, messages: readonly RequestMessage[], resolveImageUrl: CodexImageUrlResolver, names: ReadonlyMap<string, string>): Promise<PreparedCodexHistory>;
 /** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
 export declare function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void;
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */

@@ -116,6 +116,55 @@ function isCurrentTurnInput(message: RequestMessage): boolean {
     && message.content.every(block => block.type === 'text' || block.type === 'image')
 }
 
+class MissingCallError extends Error {}
+
+export function removesOwnBundle(name: string, args: unknown): boolean {
+  const command = args as { action?: unknown; target?: unknown } | null
+  return name === 'plugin_manager' && command?.action === 'remove_bundle' && command.target === 'codex-plugin-dsh'
+}
+
+/** A provider can disappear before its own successful uninstall reaches Codex.
+ * Only import this as completed history on fresh user input, never answer a pending RPC. */
+export async function verifyOrRebuildHistory(
+  history: PreparedCodexHistory,
+  thread: unknown,
+  messages: readonly RequestMessage[],
+  resolveImageUrl: CodexImageUrlResolver,
+  names: ReadonlyMap<string, string>,
+): Promise<PreparedCodexHistory> {
+  try {
+    assertRecordedToolResult(history, thread)
+    return history
+  } catch (error) {
+    const output = history.toolOutput
+    const item = output?.contentItems[0]
+    if (!(error instanceof MissingCallError) || !output?.success || !history.turnInput.length ||
+      output.name !== names.get('plugin_manager') ||
+      output.contentItems.length !== 1 || item?.type !== 'inputText') throw error
+    const index = messages.findIndex(m => m.role === 'tool' && m.toolCallId === history.checkpoint?.pendingCallId)
+    // DSH appends time and workspace context after the human message.
+    if (index < 1 || !messages.slice(index + 1).some(message =>
+      message.role === 'user' && message.source?.kind === 'user' &&
+      message.content.some(block => block.type === 'image' || (block.type === 'text' && block.text.trim())))) throw error
+    const step = messages[index - 1]
+    if (step?.role !== 'assistant' || !step.content.some(block =>
+      block.type === 'tool-call' && removesOwnBundle(block.name, output.arguments))) throw error
+    let receipt
+    try { receipt = JSON.parse(item.text) } catch { throw error }
+    if (receipt?.stage !== 'remove' || receipt.target !== 'codex-plugin-dsh' ||
+      receipt.changed !== true || receipt.application !== 'applied' || receipt.packageResult?.exitCode !== 0) throw error
+    const prior = await responseItems(messages.slice(0, index - 1), resolveImageUrl, names)
+    return {
+      turnInput: history.turnInput,
+      injectItems: boundedReplay([...prior, {
+        type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', annotations: [], text:
+          'DSH confirmed removal of codex-plugin-dsh before the provider disconnected. Do not repeat removal. Check current installation before any further changes.' }],
+      }]),
+    }
+  }
+}
+
 /** Compare a durable DSH receipt with the recovered App Server turn, never a live acknowledgement. */
 export function assertRecordedToolResult(history: PreparedCodexHistory, thread: unknown): void {
   const { checkpoint, toolOutput } = history
@@ -148,7 +197,7 @@ export function assertRecordedToolResult(history: PreparedCodexHistory, thread: 
   }
   const matches = record.turns.flatMap(t => t.items).filter(item => item?.id === checkpoint.pendingCallId)
   const item = matches[0]
-  if (!matches.length) throw fail('missing-call')
+  if (!matches.length) throw new MissingCallError(fail('missing-call').message)
   if (matches.length !== 1) throw fail('duplicate-call')
   if (!turn.items.includes(item)) throw fail('wrong-turn')
   if (item.type !== 'dynamicToolCall') throw fail('call-type-mismatch')

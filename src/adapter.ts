@@ -26,7 +26,7 @@ import {
   type AppServerConnectionObserver,
   type AppServerNotification,
 } from './app-server.ts'
-import { assertRecordedToolResult, prepareCodexHistory, type CodexReplayState } from './history.ts'
+import { removesOwnBundle, verifyOrRebuildHistory, prepareCodexHistory, type CodexReplayState } from './history.ts'
 import { TurnStatus } from './diagnostics.ts'
 import { attachmentDataUrl } from './images.ts'
 import {
@@ -616,6 +616,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
             throw error
           }
           active.seenCalls.add(call.callId)
+          if (removesOwnBundle(call.tool, call.arguments)) {
+            event.response.resolve({
+              success: false,
+              contentItems: [{ type: 'inputText', text: 'Cannot uninstall the running Codex provider from its own turn. Use the DSH plugin manager after the turn ends.' }],
+            })
+            continue
+          }
           active.calls++
           active.status.call(call.callId)
           active.awaiting = event
@@ -863,16 +870,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         ...this.threadParams(options, cwd, await this.isolationConfig(connection, signal), names),
         toolSourcePolicy: { mode: 'dynamicOnly', version: 1, catalogSignature: toolSignature },
       }
-      if (history.checkpoint === undefined) {
-        const threadResult = await connection.request(
-          'thread/start',
-          { ...threadConfig, ephemeral: false, dynamicTools: codexDynamicToolsWithNames(options.tools, names) },
-          signal,
-        )
-        requireToolPolicy(threadResult, toolSignature)
-        const thread = object(threadResult.thread, 'thread result')
-        threadId = string(thread.id, 'thread id')
-      } else {
+      if (history.checkpoint !== undefined) {
         threadId = history.checkpoint.threadId
         // Every operation owns a fresh App Server subprocess. A checkpointed
         // thread is on disk, but it is not in this process's ThreadManager
@@ -883,8 +881,21 @@ export class CodexAppServerAdapter extends LlmAdapter {
           throw new Error('codex-plugin-dsh: App Server returned a different thread ID on resume')
         }
         // Anonymous turn/start.toolOutput cannot prove which call would receive it.
-        if (history.toolOutput !== undefined) assertRecordedToolResult(history, resumed.thread)
+        if (history.toolOutput !== undefined) {
+          history = await verifyOrRebuildHistory(history, resumed.thread, sessionMessages, resolveImageUrl, historyToolNames)
+        }
       }
+      if (history.checkpoint === undefined) {
+        const threadResult = await connection.request(
+          'thread/start',
+          { ...threadConfig, ephemeral: false, dynamicTools: codexDynamicToolsWithNames(options.tools, names) },
+          signal,
+        )
+        requireToolPolicy(threadResult, toolSignature)
+        const thread = object(threadResult.thread, 'thread result')
+        threadId = string(thread.id, 'thread id')
+      }
+      if (!threadId) throw new Error('codex-plugin-dsh: missing thread ID')
       if (history.checkpoint === undefined && history.injectItems.length > 0) {
         await connection.request('thread/inject_items', {
           threadId,

@@ -11,6 +11,7 @@ import {
 } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import {
+  verifyOrRebuildHistory,
   assertRecordedToolResult,
   prepareCodexHistory,
   responseItems,
@@ -108,6 +109,38 @@ describe('prepareCodexHistory', () => {
     })
     await expect(prepareCodexHistory([user('first'), assistant, user('second')], provider, resolveImageUrl))
       .resolves.toMatchObject({ checkpoint: first, injectItems: [], turnInput: [{ text: 'second' }] })
+  })
+
+  it('imports confirmed provider removal only on fresh input without replaying the call', async () => {
+    const id = ToolCallId('remove')
+    const state = { ...checkpoint(), pendingCallId: id, toolPolicyVersion: 1 as const }
+    const call = createAssistantMessage({
+      content: [{ type: 'tool-call', id, name: 'plugin_manager', arguments: '{"action":"remove_bundle","target":"codex-plugin-dsh"}' }],
+      source: { provider, model: 'gpt-test', replayState: state },
+    })
+    const names = new Map([['plugin_manager', 'plugin_manager']])
+    const recover = async (application: string, fresh = true, items: unknown[] = [], context: Message[] = []) => {
+      const receipt = { stage: 'remove', target: 'codex-plugin-dsh', application, changed: true, packageResult: { exitCode: 0 } }
+      const result = createToolResultMessage({ callId: id, content: [{ type: 'text', text: JSON.stringify(receipt) }], isError: false })
+      const messages = [user('switch'), call, result, ...(fresh ? [user('done')] : []), ...context]
+      const history = await prepareCodexHistory(messages, provider, resolveImageUrl, false, names)
+      return verifyOrRebuildHistory(history, { id: state.threadId, turns: [{ id: state.turnId, items }] }, messages, resolveImageUrl, names)
+    }
+    const rebuilt = await recover('applied')
+    expect(rebuilt.checkpoint).toBeUndefined()
+    expect(rebuilt.toolOutput).toBeUndefined()
+    expect(rebuilt.injectItems.map(item => item.type)).toEqual(['message', 'message'])
+    expect(rebuilt.turnInput).toMatchObject([{ text: 'done' }])
+    const reminder = createUserMessage({
+      content: [{ type: 'text', text: '<system-reminder>time</system-reminder>' }],
+      source: { kind: 'user-approval' },
+    })
+    const withContext = await recover('applied', true, [], [reminder])
+    expect(withContext.turnInput).toMatchObject([{ text: 'done' }, { text: '<system-reminder>time</system-reminder>' }])
+    await expect(recover('applied', false, [], [reminder])).rejects.toThrow('[missing-call]')
+    await expect(recover('pending')).rejects.toThrow('[missing-call]')
+    await expect(recover('applied', false)).rejects.toThrow('[missing-call]')
+    await expect(recover('applied', true, [{ id, type: 'other' }])).rejects.toThrow('[call-type-mismatch]')
   })
 
   it('requires the same durable call and result, including when a new user message follows', async () => {
