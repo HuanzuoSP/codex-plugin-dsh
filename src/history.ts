@@ -228,6 +228,26 @@ function assistantHistoryItems(
   return items
 }
 
+// Large DSH forks can exceed the model window before remote compaction runs.
+// Bound only completed replay items. Live inputs and pending tool results stay intact.
+function boundedReplay(items: readonly Record<string, unknown>[]): readonly Record<string, unknown>[] {
+  let remaining = 192 * 1024
+  let start = items.length
+  while (start > 0) {
+    remaining -= Buffer.byteLength(JSON.stringify(items[start - 1])) + 1
+    if (remaining < 0) break
+    start--
+  }
+  if (start === 0) return items
+  // Keep a contiguous suffix, starting after any tool sequence cut by the limit.
+  while (start < items.length && items[start]?.type !== 'message') start++
+  const prefix = items.slice(0, start).filter(item => item.role === 'system')
+  return [...prefix, {
+    type: 'message', role: 'assistant', status: 'completed',
+    content: [{ type: 'output_text', text: '[Earlier history omitted during DSH replay. Verify prior actions before repeating them.]', annotations: [] }],
+  }, ...items.slice(start)]
+}
+
 /** Map completed DSH history to raw Responses items accepted by `thread/inject_items`. */
 export async function responseItems(
   messages: readonly RequestMessage[],
@@ -319,7 +339,7 @@ export async function prepareCodexHistory(
   return {
     ...checkpoint === undefined ? {} : { checkpoint: checkpoint.state },
     ...toolOutput ? { toolOutput } : {},
-    injectItems: toolOutput ? [] : await responseItems(historical, resolveImageUrl, codexToolNames),
+    injectItems: toolOutput ? [] : boundedReplay(await responseItems(historical, resolveImageUrl, codexToolNames)),
     turnInput,
   }
 }

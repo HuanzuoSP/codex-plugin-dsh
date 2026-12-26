@@ -376,3 +376,18 @@ describe('prepareCodexHistory', () => {
     )).rejects.toThrow('no compatible App Server checkpoint')
   })
 })
+
+it('bounds rebuilt branch history without changing the current input', async () => {
+  const assistant = createAssistantMessage({
+    content: [{ type: 'text', text: 'recent answer' }],
+    source: { provider, model: 'gpt-test', replayState: checkpoint() },
+  })
+  const replay = await prepareCodexHistory(
+    [user('旧'.repeat(90000)), user('recent question'), assistant, user('next')],
+    provider, resolveImageUrl, true,
+  )
+  expect(JSON.stringify(replay.injectItems)).not.toContain('旧')
+  expect(JSON.stringify(replay.injectItems)).toContain('recent question')
+  expect(JSON.stringify(replay.injectItems)).toContain('recent answer')
+  expect(replay.turnInput).toEqual([{ type: 'text', text: 'next', text_elements: [] }])
+})
