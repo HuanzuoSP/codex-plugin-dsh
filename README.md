@@ -105,3 +105,63 @@ node scripts/build.mjs --candidate
 `--candidate` 将构建写入独立目录。默认的 `pnpm run build` 会重建 `lib/`，使用本地链接的实例可能受影响。真实模型测试会使用当前 Codex 登录并消耗额度，运行前请查看[测试入口](docs/tool-recovery-plan.md)和[验收记录](docs/stability-roadmap.md)。
 
 [架构与协议](docs/architecture.md) · [并发测试](docs/concurrent.md) · [MIT 许可证](LICENSE)
+
+## 内网 TCP 连接（可选）
+
+默认使用本机 Codex。远程模式通过 TLS 1.3 双向认证转发 App Server 的 JSONL，每条连接启动一个独立进程。两端需要 Node.js，DSH 子进程的 PATH 要能找到 node。远端使用已登录并支持 dynamicOnly 的 Codex 原生可执行文件。
+
+仅向完全信任的机器发放证书。持有客户端证书的一方可以直接调用远端 App Server，权限可能超出 DSH 工具范围。请使用专用低权限账户、专用 CA 和防火墙来源白名单。聊天、工具内容和线程记录会发往远端，远端也能向 DSH 请求调用工具。
+
+1. 请用专用 CA 分别签发服务端证书（serverAuth，SAN 包含服务器 IP）和客户端证书（clientAuth）。两端各自目录放入 PEM 格式的 ca.pem、cert.pem、key.pem。仅本端账户可读本端私钥，CA 私钥离线保存。
+2. 在远端插件目录启动服务，按实际情况替换 IP、证书目录和可执行文件路径。只支持 RFC 1918 或回环 IPv4 地址。此端口使用插件自带的 TCP 桥协议。
+
+```powershell
+node lib/tcp.js serve 192.168.1.20 7443 D:\certs\server D:\tools\codex.exe
+```
+
+3. 在本机 DSH 的 cordis.patch.yml 已有插件条目下合并以下配置。tcpCwd 是远端已存在的工作目录，留空时沿用本机工作区路径。工具仍由本机 DSH 执行，文件不会自动同步。远程模式忽略本地 executable 和 env。
+
+```yaml
+- id: codex-app-server-provider
+  name: codex-plugin-dsh
+  config:
+    tcpHost: 192.168.1.20
+    tcpPort: 7443
+    tcpCertDir: 'D:\certs\client'
+    tcpCwd: 'D:\work\codex'
+```
+
+4. 重启 DSH 后先用新聊天测试。切换主机前等待工具调用结束。删除 tcpHost 并重启即可恢复本机模式。远程连接失败时不会自动切换到本机。
+
+在插件源码目录执行 `node --test tests/tcp.mjs` 可用临时证书测试回环连接。需要 OpenSSL 和 Codex，可通过 CODEX_BIN 指定可执行文件。
+
+## 普通 TCP 转发（无认证、无加密）
+
+适用于受信任的局域网或 WireGuard 隧道。插件接受私有 IPv4 和回环地址，不检查网卡类型。绑定局域网 IP 后，路由可达且防火墙允许的设备都能连接。请用防火墙仅放行可信设备。任何能连接的客户端都能访问该账户的 App Server 接口，进程之间没有文件或会话隔离。需要加密时使用上面的双向 TLS 或加密隧道。
+
+在已登录 Codex 的设备上，从插件目录运行以下命令，替换为实际监听 IP 和 Codex 可执行文件路径。
+
+```powershell
+node lib/tcp.js serve-tcp 192.168.1.20 4500 D:\tools\codex.exe
+```
+
+客户端在已有插件条目中配置以下字段，重启 DSH。不要同时配置 tcpHost 或 tcpCertDir。可用 tcpCwd 指定服务端工作目录。客户端需要 Node.js，无需安装 Codex。
+
+```yaml
+config:
+  tcpRemote: '192.168.1.20:4500'
+```
+
+移除 tcpRemote 恢复本机模式。服务端用 Ctrl+C 停止监听。
+
+旧版配置 wireguardRemote 和命令 serve-wg、client-wg 仍可使用。
+
+### Bash 启动脚本
+
+在插件源码仓库根目录运行。默认仅监听 `127.0.0.1:4500`，可通过第三个参数或 `CODEX_BIN` 指定 Codex 可执行文件。
+
+```bash
+bash scripts/serve-tcp.sh 192.168.1.20 4500
+```
+
+若需监听所有 IPv4 网卡，可用 `bash scripts/serve-tcp.sh 0.0.0.0 4500`。请先用防火墙限制来源。客户端从启动输出中选择可达的实际内网 IP，不能将 `0.0.0.0` 填入 `tcpRemote`。

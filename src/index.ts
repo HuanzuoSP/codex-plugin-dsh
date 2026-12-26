@@ -3,6 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands'
 import z from '@deepseek-ai/schemastery'
+import { validateTcp, tcpEndpoint } from './tcp.ts'
 import type {} from '@deepseek-ai/dsh-attachment'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-llm'
@@ -20,6 +21,14 @@ export const inject = ['llm', 'subprocess', 'sessions', 'agents', 'approval', 'a
 
 /** Deployment configuration for the local Codex CLI process. */
 export interface Config {
+  /** Optional private IPv4 of a trusted Codex TLS bridge. */
+  tcpRemote?: string
+  /** @deprecated Use tcpRemote. */
+  wireguardRemote?: string
+  tcpHost?: string
+  tcpPort?: number
+  tcpCertDir?: string
+  tcpCwd?: string
   /** Bare command or absolute path resolved in the DSH subprocess execution world. */
   executable?: string
   /** Explicit environment layered over DSH's credential-scrubbed child environment. */
@@ -39,6 +48,12 @@ export interface Config {
 }
 
 export const Config: z<Config> = z.object({
+  tcpRemote: z.string().default(''),
+  wireguardRemote: z.string().default(''),
+  tcpHost: z.string().default(''),
+  tcpPort: z.number().default(7443),
+  tcpCertDir: z.string().default(''),
+  tcpCwd: z.string().default(''),
   executable: z.string().default('codex'),
   env: z.dict(z.string()).default({}),
   modelCacheMs: z.number().default(30_000),
@@ -69,7 +84,19 @@ function resolvedConfig(config: Config): AdapterConfig {
   if (!Number.isSafeInteger(resolved.modelPageSize) || resolved.modelPageSize <= 0) {
     throw new Error('codex-plugin-dsh: modelPageSize must be a positive safe integer')
   }
+  if (resolved.tcpRemote && resolved.wireguardRemote && resolved.tcpRemote !== resolved.wireguardRemote)
+    throw new Error('Conflicting tcpRemote and wireguardRemote addresses')
+  const address = resolved.tcpRemote || resolved.wireguardRemote
+  if (address && (resolved.tcpHost || resolved.tcpCertDir))
+    throw new Error('Use either tcpRemote or TLS settings')
+  if (resolved.tcpHost) validateTcp(resolved.tcpHost, resolved.tcpPort, resolved.tcpCertDir)
+  const tcp = address
+    ? { ...tcpEndpoint(address), cwd: resolved.tcpCwd }
+    : resolved.tcpHost
+      ? { host: resolved.tcpHost, port: resolved.tcpPort, dir: resolved.tcpCertDir, cwd: resolved.tcpCwd }
+      : undefined
   return {
+    ...(tcp ? { tcp } : {}),
     executable: resolved.executable,
     env: resolved.env,
     modelCacheMs: resolved.modelCacheMs,

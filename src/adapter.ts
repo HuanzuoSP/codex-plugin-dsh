@@ -1,6 +1,7 @@
 /** Codex App Server implementation of the DeepSeek Harness LLM adapter API. */
 
 import { channel } from 'node:diagnostics_channel'
+import { fileURLToPath } from 'node:url'
 import { extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment'
@@ -62,7 +63,9 @@ function requireToolPolicy(result: Record<string, unknown>, signature: string): 
 
 const WINDOWS_EXECUTABLE_ENV = 'DSH_CODEX_APP_SERVER_EXECUTABLE'
 
-function systemSignature(system: string | undefined, model: string): string {
+function systemSignature(system: string | undefined, model: string, tcp: AdapterConfig['tcp']): string {
+  // Checkpoints live on the selected Codex host. Keep existing local signatures stable.
+  if (tcp) return JSON.stringify([system ?? '', model, tcp.host, tcp.port, tcp.cwd])
   return JSON.stringify([system ?? '', model])
 }
 
@@ -83,6 +86,7 @@ function dshToCodexToolNames(names: ReadonlyMap<string, string>): ReadonlyMap<st
 
 /** Resolved process and timeout configuration owned by the plugin deployment. */
 export interface AdapterConfig {
+  readonly tcp?: { host: string; port: number; dir?: string; cwd: string }
   readonly executable: string
   readonly env: Record<string, string>
   readonly modelCacheMs: number
@@ -559,7 +563,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (active.dshToolSignature !== codexToolSignature(options.tools, new Map())) {
         throw new Error('codex-plugin-dsh: the DSH tool catalog changed while an App Server dynamic tool call was pending')
       }
-      if (active.systemSignature !== systemSignature(options.system, options.model)) {
+      if (active.systemSignature !== systemSignature(options.system, options.model, this.config.tcp)) {
         throw new Error('codex-plugin-dsh: system instructions or model changed while an App Server dynamic tool call was pending')
       }
       options.signal?.throwIfAborted()
@@ -800,7 +804,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       false,
       historyToolNames,
     )
-    const requestedSystemSignature = systemSignature(options.system, options.model)
+    const requestedSystemSignature = systemSignature(options.system, options.model, this.config.tcp)
     const toolSignature = codexToolSignature(options.tools, names)
     const checkpoint = history.checkpoint
     if (checkpoint !== undefined && history.toolOutput !== undefined) {
@@ -1023,7 +1027,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
   ): Record<string, unknown> {
     const baseInstructions = codexToolInstructions(options.system, toolNames)
     return {
-      cwd,
+      cwd: this.config.tcp?.cwd || cwd,
       model: options.model,
       approvalPolicy: 'on-request',
       sandbox: 'read-only',
@@ -1143,12 +1147,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
     requestHandler: (method: string, params: Record<string, unknown>) => Promise<unknown>,
     observer?: AppServerConnectionObserver,
   ): Promise<CodexAppServerConnection> {
-    const executable = await this.ctx.subprocess.resolveExecutable(this.config.executable, this.config.env, signal)
+    const tcp = this.config.tcp
+    const executable = await this.ctx.subprocess.resolveExecutable(tcp ? 'node' : this.config.executable, tcp ? {} : this.config.env, signal)
     const batchShim = process.platform === 'win32' && ['.cmd', '.bat'].includes(extname(executable).toLowerCase())
     const commandInterpreter = batchShim
       ? await this.ctx.subprocess.resolveExecutable('cmd.exe', this.config.env, signal)
       : undefined
-    const invocation = codexAppServerInvocation(executable, this.config.env, process.platform, commandInterpreter)
+    const invocation = tcp
+      ? { argv: [executable, fileURLToPath(new URL('./tcp.js', import.meta.url)), tcp.dir ? 'client' : 'client-tcp', tcp.host, String(tcp.port), ...(tcp.dir ? [tcp.dir] : [])], env: {} }
+      : codexAppServerInvocation(executable, this.config.env, process.platform, commandInterpreter)
     this.lifetime.signal.throwIfAborted()
     signal.throwIfAborted()
     const child: SubprocessHandle = this.ctx.subprocess.spawn({

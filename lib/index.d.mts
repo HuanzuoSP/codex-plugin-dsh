@@ -6,6 +6,14 @@ export declare const name = "codex-plugin-dsh";
 export declare const inject: string[];
 /** Deployment configuration for the local Codex CLI process. */
 export interface Config {
+    /** Optional private IPv4 of a trusted Codex TLS bridge. */
+    tcpRemote?: string;
+    /** @deprecated Use tcpRemote. */
+    wireguardRemote?: string;
+    tcpHost?: string;
+    tcpPort?: number;
+    tcpCertDir?: string;
+    tcpCwd?: string;
     /** Bare command or absolute path resolved in the DSH subprocess execution world. */
     executable?: string;
     /** Explicit environment layered over DSH's credential-scrubbed child environment. */

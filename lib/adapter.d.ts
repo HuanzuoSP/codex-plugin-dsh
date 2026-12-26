@@ -7,6 +7,12 @@ export declare const CODEX_APP_SERVER_PROVIDER = "codex-app-server";
 export declare const CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS: string;
 /** Resolved process and timeout configuration owned by the plugin deployment. */
 export interface AdapterConfig {
+    readonly tcp?: {
+        host: string;
+        port: number;
+        dir?: string;
+        cwd: string;
+    };
     readonly executable: string;
     readonly env: Record<string, string>;
     readonly modelCacheMs: number;
