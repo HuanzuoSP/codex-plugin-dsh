@@ -1,0 +1,285 @@
+diff --git a/lib/adapter.js b/lib/adapter.js
+index 4c2f3f2..6803eda 100644
+--- a/lib/adapter.js
++++ b/lib/adapter.js
+@@ -486,12 +486,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
+                     active.calls++;
+                     active.status.call(call.callId);
+                     active.awaiting = event;
+-                    if (active.blocks.size > 0) {
+-                        throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message');
+-                    }
+                     if (call.arguments === null || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
+                         throw new LlmError(`Codex tool ${JSON.stringify(call.tool)} requires a JSON object`, 'INVALID_TOOL_ARGUMENTS');
+                     }
++                    // A background cell may need this tool result before the message completes.
++                    // Close DSH blocks now, retaining the full item for completion validation.
++                    for (const block of active.blocks.values()) {
++                        if (block.index === undefined)
++                            continue;
++                        const text = block.text.slice(block.segmentStart);
++                        yield { type: 'block-end', index: block.index, block: { type: block.type, text } };
++                        block.segmentStart = block.text.length;
++                        block.index = undefined;
++                    }
+                     const argumentsText = JSON.stringify(call.arguments);
+                     const index = active.nextBlockIndex++;
+                     const id = ToolCallId(call.callId);
+@@ -525,6 +532,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
+                     const phase = phaseOf(item.phase);
+                     const block = {
+                         index: active.nextBlockIndex++,
++                        segmentStart: 0,
+                         type: blockType(phase),
+                         phase,
+                         text: typeof item.text === 'string' ? item.text : '',
+@@ -546,11 +554,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
+                         continue;
+                     let block = active.blocks.get(itemId);
+                     if (block === undefined) {
+-                        block = { index: active.nextBlockIndex++, type: 'text', phase: null, text: '' };
++                        block = { index: undefined, segmentStart: 0, type: 'text', phase: null, text: '' };
+                         active.blocks.set(itemId, block);
+-                        yield { type: 'block-start', index: block.index, blockType: block.type };
+                     }
+                     const delta = typeof params.delta === 'string' ? params.delta : '';
++                    if (block.index === undefined) {
++                        block.index = active.nextBlockIndex++;
++                        yield { type: 'block-start', index: block.index, blockType: block.type };
++                    }
+                     block.text += delta;
+                     if (block.type === 'reasoning')
+                         yield { type: 'reasoning-delta', index: block.index, text: delta };
+@@ -571,34 +582,32 @@ export class CodexAppServerAdapter extends LlmAdapter {
+                     if (active.completedMessages.has(itemId))
+                         continue;
+                     const phase = phaseOf(item.phase);
+-                    let block = active.blocks.get(itemId);
+-                    if (block === undefined) {
+-                        block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '' };
+-                        active.blocks.set(itemId, block);
+-                        yield { type: 'block-start', index: block.index, blockType: block.type };
+-                    }
++                    const block = active.blocks.get(itemId) ?? {
++                        index: undefined, segmentStart: 0, type: blockType(phase), phase, text: '',
++                    };
+                     const completedText = typeof item.text === 'string' ? item.text : '';
+                     if (!completedText.startsWith(block.text)) {
+                         throw new Error('codex-plugin-dsh: completed agent message did not match its streamed deltas');
+                     }
+                     const tail = completedText.slice(block.text.length);
++                    active.blocks.delete(itemId);
++                    active.completedMessages.add(itemId);
++                    if (block.index === undefined) {
++                        if (!tail)
++                            continue;
++                        block.index = active.nextBlockIndex++;
++                        yield { type: 'block-start', index: block.index, blockType: block.type };
++                    }
+                     if (tail.length > 0) {
+                         if (block.type === 'reasoning')
+                             yield { type: 'reasoning-delta', index: block.index, text: tail };
+                         else
+                             yield { type: 'text-delta', index: block.index, text: tail };
+-                        block.text = completedText;
+-                    }
+-                    active.blocks.delete(itemId);
+-                    active.completedMessages.add(itemId);
+-                    if (block.type === 'reasoning') {
+-                        yield { type: 'block-end', index: block.index, block: { type: 'reasoning', text: block.text } };
+-                    }
+-                    else {
+-                        yield { type: 'block-end', index: block.index, block: { type: 'text', text: block.text } };
+-                        if (block.phase !== 'commentary' && block.text.trim().length > 0)
+-                            active.finalOutput = true;
+                     }
++                    const text = completedText.slice(block.segmentStart);
++                    yield { type: 'block-end', index: block.index, block: { type: block.type, text } };
++                    if (block.type === 'text' && block.phase !== 'commentary' && text.trim())
++                        active.finalOutput = true;
+                     continue;
+                 }
+                 if (method === 'thread/tokenUsage/updated') {
+diff --git a/src/adapter.ts b/src/adapter.ts
+index 7e15200..85de89f 100644
+--- a/src/adapter.ts
++++ b/src/adapter.ts
+@@ -112,7 +112,9 @@ interface CatalogModel {
+ }
+ 
+ interface ActiveBlock {
+-  readonly index: number
++  // Codex items can span DSH steps. Only the current segment has a DSH index.
++  index: number | undefined
++  segmentStart: number
+   type: 'text' | 'reasoning'
+   phase: 'commentary' | 'final_answer' | null
+   text: string
+@@ -626,12 +628,18 @@ export class CodexAppServerAdapter extends LlmAdapter {
+           active.calls++
+           active.status.call(call.callId)
+           active.awaiting = event
+-          if (active.blocks.size > 0) {
+-            throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message')
+-          }
+           if (call.arguments === null || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
+             throw new LlmError(`Codex tool ${JSON.stringify(call.tool)} requires a JSON object`, 'INVALID_TOOL_ARGUMENTS')
+           }
++          // A background cell may need this tool result before the message completes.
++          // Close DSH blocks now, retaining the full item for completion validation.
++          for (const block of active.blocks.values()) {
++            if (block.index === undefined) continue
++            const text = block.text.slice(block.segmentStart)
++            yield { type: 'block-end', index: block.index, block: { type: block.type, text } }
++            block.segmentStart = block.text.length
++            block.index = undefined
++          }
+           const argumentsText = JSON.stringify(call.arguments)
+           const index = active.nextBlockIndex++
+           const id = ToolCallId(call.callId)
+@@ -659,8 +667,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
+           const itemId = string(item.id, 'agent message item id')
+           if (active.blocks.has(itemId) || active.completedMessages.has(itemId)) continue
+           const phase = phaseOf(item.phase)
+-          const block: ActiveBlock = {
++          const block = {
+             index: active.nextBlockIndex++,
++            segmentStart: 0,
+             type: blockType(phase),
+             phase,
+             text: typeof item.text === 'string' ? item.text : '',
+@@ -679,11 +688,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
+           if (active.completedMessages.has(itemId)) continue
+           let block = active.blocks.get(itemId)
+           if (block === undefined) {
+-            block = { index: active.nextBlockIndex++, type: 'text', phase: null, text: '' }
++            block = { index: undefined, segmentStart: 0, type: 'text', phase: null, text: '' }
+             active.blocks.set(itemId, block)
+-            yield { type: 'block-start', index: block.index, blockType: block.type }
+           }
+           const delta = typeof params.delta === 'string' ? params.delta : ''
++          if (block.index === undefined) {
++            block.index = active.nextBlockIndex++
++            yield { type: 'block-start', index: block.index, blockType: block.type }
++          }
+           block.text += delta
+           if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: delta }
+           else yield { type: 'text-delta', index: block.index, text: delta }
+@@ -699,30 +711,28 @@ export class CodexAppServerAdapter extends LlmAdapter {
+           const itemId = string(item.id, 'completed agent message item id')
+           if (active.completedMessages.has(itemId)) continue
+           const phase = phaseOf(item.phase)
+-          let block = active.blocks.get(itemId)
+-          if (block === undefined) {
+-            block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '' }
+-            active.blocks.set(itemId, block)
+-            yield { type: 'block-start', index: block.index, blockType: block.type }
++          const block = active.blocks.get(itemId) ?? {
++            index: undefined, segmentStart: 0, type: blockType(phase), phase, text: '',
+           }
+           const completedText = typeof item.text === 'string' ? item.text : ''
+           if (!completedText.startsWith(block.text)) {
+             throw new Error('codex-plugin-dsh: completed agent message did not match its streamed deltas')
+           }
+           const tail = completedText.slice(block.text.length)
++          active.blocks.delete(itemId)
++          active.completedMessages.add(itemId)
++          if (block.index === undefined) {
++            if (!tail) continue
++            block.index = active.nextBlockIndex++
++            yield { type: 'block-start', index: block.index, blockType: block.type }
++          }
+           if (tail.length > 0) {
+             if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: tail }
+             else yield { type: 'text-delta', index: block.index, text: tail }
+-            block.text = completedText
+-          }
+-          active.blocks.delete(itemId)
+-          active.completedMessages.add(itemId)
+-          if (block.type === 'reasoning') {
+-            yield { type: 'block-end', index: block.index, block: { type: 'reasoning', text: block.text } }
+-          } else {
+-            yield { type: 'block-end', index: block.index, block: { type: 'text', text: block.text } }
+-            if (block.phase !== 'commentary' && block.text.trim().length > 0) active.finalOutput = true
+           }
++          const text = completedText.slice(block.segmentStart)
++          yield { type: 'block-end', index: block.index, block: { type: block.type, text } }
++          if (block.type === 'text' && block.phase !== 'commentary' && text.trim()) active.finalOutput = true
+           continue
+         }
+         if (method === 'thread/tokenUsage/updated') {
+diff --git a/tests/shutdown.spec.ts b/tests/shutdown.spec.ts
+index 642fa33..5578ccc 100644
+--- a/tests/shutdown.spec.ts
++++ b/tests/shutdown.spec.ts
+@@ -330,6 +330,70 @@ it('rejects a cyclic model cursor before requesting the same page twice', async
+   }
+ })
+ 
++it.each(['commentary', 'final_answer'])('splits %s around tool calls without replaying prefixes', async phase => {
++  const f = fixture()
++  const emit = (method: string, data: object) => f.send({
++    method, params: { threadId: 't', turnId: 'u', ...data },
++  })
++  const item = { type: 'agentMessage', id: 'a', phase, text: 'one' }
++  const type = phase === 'commentary' ? 'reasoning' : 'text'
++  try {
++    await f.start()
++    const first = new BlockAssembler()
++    const pending = f.start(true, chunk => first.push(chunk))
++    emit('item/started', { item })
++    emit('item/agentMessage/delta', { itemId: 'a', delta: '!' })
++    f.call(2)
++    await pending
++    expect(first.blocks()).toMatchObject([{ type, text: 'one!' }, { type: 'tool-call', id: '2' }])
++    const second = new BlockAssembler()
++    const more = f.start(2, chunk => second.push(chunk))
++    emit('item/started', { item })
++    emit('item/agentMessage/delta', { itemId: 'a', delta: 'two' })
++    f.call(3)
++    await more
++    expect(second.blocks()).toMatchObject([{ type, text: 'two' }, { type: 'tool-call', id: '3' }])
++    const last = new BlockAssembler()
++    const done = f.start(3, chunk => last.push(chunk), 'stop')
++    emit('item/completed', { item: { ...item, text: 'one!twothree' } })
++    emit('item/completed', { item: { ...item, id: 'b', phase: 'final_answer', text: 'done' } })
++    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
++    await done
++    expect(last.blocks()).toEqual([{ type, text: 'three' }, { type: 'text', text: 'done' }])
++  } finally {
++    await f.cleanup()
++  }
++})
++
++it.each(['same', 'mismatch'])('validates a suspended message with %s completion', async mode => {
++  const f = fixture()
++  const emit = (method: string, data: object) => f.send({
++    method, params: { threadId: 't', turnId: 'u', ...data },
++  })
++  try {
++    await f.start()
++    const pending = f.start(true)
++    emit('item/agentMessage/delta', { itemId: 'a', delta: 'prefix' })
++    f.call(2)
++    await pending
++    const final = new BlockAssembler()
++    const done = f.start(2, chunk => final.push(chunk), 'stop')
++    emit('item/completed', { item: {
++      type: 'agentMessage', id: 'a', text: mode === 'same' ? 'prefix' : 'changed',
++    } })
++    if (mode === 'mismatch') {
++      await expect(done).rejects.toThrow('did not match its streamed deltas')
++      return
++    }
++    emit('item/completed', { item: { type: 'agentMessage', id: 'b', text: 'done' } })
++    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
++    await done
++    expect(final.blocks()).toEqual([{ type: 'text', text: 'done' }])
++  } finally {
++    await f.cleanup()
++  }
++})
++
+ it('streams seeded commentary and final text exactly once across a tool boundary', async () => {
+   const f = fixture()
+   const emit = (method: string, data: object) => f.send({

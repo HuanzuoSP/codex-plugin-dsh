@@ -1,0 +1,150 @@
+[
+  {
+    "seq": 379,
+    "utc": "2026-12-26T14:42:31.760Z",
+    "type": "step/start",
+    "turn": 1,
+    "step": 71
+  },
+  {
+    "seq": 380,
+    "utc": "2026-12-26T14:42:33.685Z",
+    "type": "assistant/message",
+    "turn": 1,
+    "step": 71,
+    "events": [
+      {
+        "utc": "2026-12-26T14:42:33.684Z",
+        "kind": "block-start",
+        "block": "tool-call"
+      },
+      {
+        "utc": "2026-12-26T14:42:33.684Z",
+        "kind": "block-end"
+      },
+      {
+        "utc": "2026-12-26T14:42:33.684Z",
+        "kind": "finish",
+        "finish": "tool-calls"
+      }
+    ]
+  },
+  {
+    "seq": 381,
+    "utc": "2026-12-26T14:42:33.685Z",
+    "type": "tool/call",
+    "turn": 1,
+    "step": 71,
+    "tool": "document_convert"
+  },
+  {
+    "seq": 382,
+    "utc": "2026-12-26T14:42:34.686Z",
+    "type": "tool/result",
+    "turn": 1,
+    "step": 71
+  },
+  {
+    "seq": 383,
+    "utc": "2026-12-26T14:42:34.686Z",
+    "type": "step/end",
+    "turn": 1,
+    "step": 71
+  },
+  {
+    "seq": 384,
+    "utc": "2026-12-26T14:42:34.698Z",
+    "type": "step/start",
+    "turn": 1,
+    "step": 72
+  },
+  {
+    "seq": 385,
+    "utc": "2026-12-26T14:42:34.703Z",
+    "type": "assistant/message",
+    "turn": 1,
+    "step": 72,
+    "events": [
+      {
+        "utc": "2026-12-26T14:42:34.703Z",
+        "kind": "block-start",
+        "block": "tool-call"
+      },
+      {
+        "utc": "2026-12-26T14:42:34.703Z",
+        "kind": "block-end"
+      },
+      {
+        "utc": "2026-12-26T14:42:34.703Z",
+        "kind": "finish",
+        "finish": "tool-calls"
+      }
+    ]
+  },
+  {
+    "seq": 386,
+    "utc": "2026-12-26T14:42:34.704Z",
+    "type": "tool/call",
+    "turn": 1,
+    "step": 72,
+    "tool": "document_convert"
+  },
+  {
+    "seq": 387,
+    "utc": "2026-12-26T14:42:35.688Z",
+    "type": "tool/result",
+    "turn": 1,
+    "step": 72
+  },
+  {
+    "seq": 388,
+    "utc": "2026-12-26T14:42:35.689Z",
+    "type": "step/end",
+    "turn": 1,
+    "step": 72
+  },
+  {
+    "seq": 389,
+    "utc": "2026-12-26T14:42:35.701Z",
+    "type": "step/start",
+    "turn": 1,
+    "step": 73
+  },
+  {
+    "seq": 390,
+    "utc": "2026-12-26T14:42:35.738Z",
+    "type": "assistant/attempt",
+    "turn": 1,
+    "step": 73,
+    "events": [
+      {
+        "utc": "2026-12-26T14:42:35.706Z",
+        "kind": "block-start",
+        "block": "reasoning"
+      },
+      {
+        "utc": "2026-12-26T14:42:35.738Z",
+        "kind": "finish",
+        "finish": "error"
+      }
+    ],
+    "failure": {
+      "message": "codex-plugin-dsh: App Server requested a dynamic tool with an open agent message",
+      "code": "UNKNOWN"
+    }
+  },
+  {
+    "seq": 391,
+    "utc": "2026-12-26T14:42:35.739Z",
+    "type": "step/end",
+    "turn": 1,
+    "step": 73
+  },
+  {
+    "seq": 392,
+    "utc": "2026-12-26T14:42:35.740Z",
+    "type": "turn/end",
+    "turn": 1,
+    "end": "error"
+  }
+]

@@ -18,6 +18,8 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   let sessionMessages: readonly Message[] = []
   const session = { header: { cwd: process.cwd() }, deriveMessages: () => sessionMessages }
   const signal = new AbortController()
+  const accountErrors: string[] = []
+  const requests: string[] = []
   const modelRequests: string[] = []
   const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
   let recordedTurns: unknown[] = []
@@ -49,6 +51,11 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
     const { id, method, params } = JSON.parse(String(chunk))
     if (method === 'thread/start') wireTool = params.dynamicTools[0]?.tools[0]?.name ?? tool
     if (!id || !method) return
+    requests.push(method)
+    if (method === 'account/read' && accountErrors.length) {
+      send({ id, error: { code: -32603, message: accountErrors.shift() } })
+      return
+    }
     if (method === 'model/list') {
       modelRequests.push(id)
       return
@@ -99,7 +106,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   }
   return {
     adapter, session, approval, send, start, cleanup, stdin, stdout, signal, sessionId, finishReply,
-    terminate, done, call, write, modelRequests, subprocess: ctx.subprocess,
+    terminate, done, call, write, modelRequests, accountErrors, requests, subprocess: ctx.subprocess,
     recordResult: (turnId: string, id: string, args: object, text: string) => {
       recordedTurns = [{ id: turnId, status: 'interrupted', items: [{
         type: 'dynamicToolCall', namespace: 'dsh', tool, id, arguments: args,
@@ -326,6 +333,70 @@ it('rejects a cyclic model cursor before requesting the same page twice', async 
     expect(f.modelRequests).toHaveLength(3)
     expect(await result).toMatchObject({ message: expect.stringContaining('cursor') })
     expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['commentary', 'final_answer'])('splits %s around tool calls without replaying prefixes', async phase => {
+  const f = fixture()
+  const emit = (method: string, data: object) => f.send({
+    method, params: { threadId: 't', turnId: 'u', ...data },
+  })
+  const item = { type: 'agentMessage', id: 'a', phase, text: 'one' }
+  const type = phase === 'commentary' ? 'reasoning' : 'text'
+  try {
+    await f.start()
+    const first = new BlockAssembler()
+    const pending = f.start(true, chunk => first.push(chunk))
+    emit('item/started', { item })
+    emit('item/agentMessage/delta', { itemId: 'a', delta: '!' })
+    f.call(2)
+    await pending
+    expect(first.blocks()).toMatchObject([{ type, text: 'one!' }, { type: 'tool-call', id: '2' }])
+    const second = new BlockAssembler()
+    const more = f.start(2, chunk => second.push(chunk))
+    emit('item/started', { item })
+    emit('item/agentMessage/delta', { itemId: 'a', delta: 'two' })
+    f.call(3)
+    await more
+    expect(second.blocks()).toMatchObject([{ type, text: 'two' }, { type: 'tool-call', id: '3' }])
+    const last = new BlockAssembler()
+    const done = f.start(3, chunk => last.push(chunk), 'stop')
+    emit('item/completed', { item: { ...item, text: 'one!twothree' } })
+    emit('item/completed', { item: { ...item, id: 'b', phase: 'final_answer', text: 'done' } })
+    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
+    await done
+    expect(last.blocks()).toEqual([{ type, text: 'three' }, { type: 'text', text: 'done' }])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['same', 'mismatch'])('validates a suspended message with %s completion', async mode => {
+  const f = fixture()
+  const emit = (method: string, data: object) => f.send({
+    method, params: { threadId: 't', turnId: 'u', ...data },
+  })
+  try {
+    await f.start()
+    const pending = f.start(true)
+    emit('item/agentMessage/delta', { itemId: 'a', delta: 'prefix' })
+    f.call(2)
+    await pending
+    const final = new BlockAssembler()
+    const done = f.start(2, chunk => final.push(chunk), 'stop')
+    emit('item/completed', { item: {
+      type: 'agentMessage', id: 'a', text: mode === 'same' ? 'prefix' : 'changed',
+    } })
+    if (mode === 'mismatch') {
+      await expect(done).rejects.toThrow('did not match its streamed deltas')
+      return
+    }
+    emit('item/completed', { item: { type: 'agentMessage', id: 'b', text: 'done' } })
+    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
+    await done
+    expect(final.blocks()).toEqual([{ type: 'text', text: 'done' }])
   } finally {
     await f.cleanup()
   }
@@ -990,6 +1061,146 @@ it('denies a new computer action during recovery of an interrupted multi-step ca
     })
     await f.start(true, undefined, 'stop')
     expect(f.write.mock.calls.some(([data]) => String(data).includes('Tools disabled during recovery'))).toBe(true)
+  } finally {
+    await f.cleanup()
+  }
+})
+
+const routingTimeout = 'workspace routing discovery timed out'
+
+it('shares one account retry before model listing without starting a turn', async () => {
+  const f = fixture()
+  try {
+    f.accountErrors.push(routingTimeout)
+    const result = Promise.all([1, 2].map(() => f.adapter.listModels(CODEX_APP_SERVER_PROVIDER)))
+    await vi.waitFor(() => expect(f.modelRequests).toHaveLength(1), { timeout: 2500 })
+    f.send({ id: f.modelRequests[0], result: { data: [{ id: 'test' }] } })
+    await expect(result).resolves.toHaveLength(2)
+    expect(f.requests).toEqual(['initialize', 'account/read', 'account/read', 'model/list'])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each([routingTimeout, 'workspace routing discovery unauthorized (401)'])('bounds usage retries for %s', async message => {
+  const f = fixture()
+  try {
+    f.accountErrors.push(message, message, message)
+    await expect(f.adapter.readUsage(f.signal.signal)).rejects.toThrow(message)
+    expect(f.requests).toEqual(['initialize', 'account/read', ...(message === routingTimeout ? ['account/read'] : [])])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it('cancels account backoff when the last catalog subscriber leaves', async () => {
+  const f = fixture()
+  try {
+    f.accountErrors.push(routingTimeout)
+    const result = f.adapter.resolveModel(CODEX_APP_SERVER_PROVIDER, 'test', f.signal.signal)
+    await tick()
+    f.signal.abort()
+    await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+    await tick()
+    expect(f.terminate).toHaveBeenCalledOnce()
+    expect(f.requests).toEqual(['initialize', 'account/read'])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+function interleavedMessage(f: ReturnType<typeof fixture>, phase: string = 'final_answer') {
+  const item = { type: 'agentMessage', id: 'split', phase, text: 'prefix' }
+  const emit = (method: string, data: object) => f.send({
+    method, params: { threadId: 't', turnId: 'u', ...data },
+  })
+  emit('item/started', { item })
+  f.call(2)
+  return () => {
+    emit('item/agentMessage/delta', { itemId: item.id, delta: '' })
+    emit('item/completed', { item })
+    emit('turn/completed', { turn: { id: 'u', status: 'completed' } })
+  }
+}
+
+it.each(['final_answer', 'commentary'])('checks the complete %s with no new suffix after queued calls', async phase => {
+  const f = fixture()
+  try {
+    await f.start()
+    const before = new BlockAssembler()
+    const pending = f.start(true, chunk => before.push(chunk))
+    const complete = interleavedMessage(f, phase)
+    f.call(3)
+    await pending
+    expect(before.blocks()).toMatchObject([{ text: 'prefix' }, { id: '2' }])
+    const between = new BlockAssembler()
+    await f.start(2, chunk => between.push(chunk))
+    expect(between.blocks()).toMatchObject([{ type: 'tool-call', id: '3' }])
+    const last = new BlockAssembler()
+    const done = f.start(3, chunk => last.push(chunk), 'stop')
+    await tick()
+    complete()
+    if (phase === 'commentary') await expect(done).rejects.toThrow('without a final answer')
+    else await done
+    expect(last.blocks()).toEqual([])
+    const replies = f.write.mock.calls.filter(([raw]) => String(raw).length).map(([raw]) => JSON.parse(String(raw)))
+      .filter(frame => typeof frame.id === 'number' && frame.result?.success)
+    expect(replies.map(reply => reply.id)).toEqual([1, 2, 3])
+  } finally {
+    await f.cleanup()
+  }
+})
+
+it.each(['abort', 'timeout', 'duplicate'])('cleans up a split message on %s', async cause => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const f = fixture()
+  try {
+    await f.start()
+    const pending = f.start(true)
+    interleavedMessage(f)
+    await pending
+    await tick()
+    f.write.mockClear()
+    if (cause === 'duplicate') {
+      const resumed = f.start(2)
+      await tick()
+      f.send({ id: 33, method: 'item/tool/call', params: {
+        threadId: 't', turnId: 'u', callId: '2', namespace: 'dsh', tool: 'bash', arguments: {},
+      } })
+      await expect(resumed).rejects.toThrow('duplicate dynamic tool call ID')
+    } else {
+      f.call(3)
+      if (cause === 'abort') f.signal.abort()
+      else await vi.advanceTimersByTimeAsync(30001)
+    }
+    await tick()
+    expect(f.terminate).toHaveBeenCalledOnce()
+    const replies = f.write.mock.calls.filter(([raw]) => String(raw).length).map(([raw]) => JSON.parse(String(raw)))
+      .filter(frame => frame.result?.success)
+    expect(replies.map(reply => reply.id)).toEqual(cause === 'duplicate' ? [2] : [])
+  } finally {
+    vi.useRealTimers()
+    await f.cleanup()
+  }
+})
+
+it('accepts only one concurrent receipt while a message is split', async () => {
+  const f = fixture()
+  try {
+    await f.start()
+    const pending = f.start(true)
+    const complete = interleavedMessage(f)
+    await pending
+    expect(JSON.parse(f.adapter.diagnosticReport(f.session))).not.toHaveProperty('cellHint')
+    const results = Promise.allSettled([f.start(2, undefined, 'stop'), f.start(2, undefined, 'stop')])
+    await tick()
+    complete()
+    const settled = await results
+    expect(settled.filter(r => r.status === 'fulfilled')).toHaveLength(1)
+    expect(settled.find(r => r.status === 'rejected')?.reason.message).toMatch(/duplicate dynamic tool result/)
+    const status = JSON.parse(f.adapter.diagnosticReport(f.session))
+    expect(status).toMatchObject({ state: 'completed', repliesToAdapter: 2 })
+    expect(status.cellHint).toContain('verify saved results')
   } finally {
     await f.cleanup()
   }

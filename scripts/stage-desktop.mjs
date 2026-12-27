@@ -20,7 +20,7 @@ assert.equal(basename(dirname(dirname(dirname(cli)))), 'dsh-recovery')
 const msys2Root = realpathSync(process.env.DSH_MSYS_ROOT)
 const bashPath = realpathSync(join(msys2Root, 'usr/bin/bash.exe'))
 const web = realpathSync(join(process.env.DSH_SEAM_ROOT, 'packages/bundle/web-app'))
-const bash = realpathSync(release ? join(release, 'dsh-bash-ucrt64') : join(pluginRoot, '../bash-ucrt64'))
+const bash = realpathSync(release ? join(release, 'dsh-bash-ucrt64') : process.env.DSH_BASH_ROOT || join(pluginRoot, '../bash-ucrt64'))
 const { Config, registerPresets } = await import(pathToFileURL(join(bash, 'presets.js')).href)
 const preset = { bashPath, msys2Root, providerManagedCompaction: true }
 let definition

@@ -1,0 +1,539 @@
+diff --git a/src/adapter.ts b/src/adapter.ts
+--- a/src/adapter.ts
++++ b/src/adapter.ts
+@@ -1,3 +1,4 @@
++import { IdleConnections, Route, type Owner } from './idle.ts'
+ /** Codex App Server implementation of the DeepSeek Harness LLM adapter API. */
+ 
+ import { setTimeout as delay } from 'node:timers/promises'
+@@ -94,6 +95,7 @@
+ 
+ /** Resolved process and timeout configuration owned by the plugin deployment. */
+ export interface AdapterConfig {
++  readonly reuseIdleMs?: number
+   readonly tcp?: { host: string; port: number; dir?: string; cwd: string }
+   readonly executable: string
+   readonly env: Record<string, string>
+@@ -197,6 +199,8 @@
+ type CloseCause = 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost'
+ 
+ interface ActiveCodexTurn {
++  readonly route: Route
++  readonly owner: Owner
+   readonly deadline: NodeJS.Timeout
+   readonly toolCount: number
+   readonly status: TurnStatus
+@@ -445,8 +449,17 @@
+     }, null, 2)
+   }
+ 
++  private readonly idle = new IdleConnections()
++
++  releaseSession(id: string, session: object): void {
++    this.idle.close(id, session)
++    const start = this.starting.get(id)
++    if (start?.session === session) start.controller.abort()
++    if (this.activeTurns.get(id)?.owner.session === session) this.closeSession(id)
++  }
++
+   private readonly sessionTurns = new Map<string, number>()
+-  private readonly starting = new Map<string, AbortController>()
++  private readonly starting = new Map<string, { session: object; controller: AbortController }>()
+   private readonly connections = new Set<CodexAppServerConnection>()
+   private readonly activeTurns = new Map<string, ActiveCodexTurn>()
+ 
+@@ -571,12 +584,12 @@
+       const window = this.cachedModels?.models.find(item => item.slug === options.model)?.contextWindow
+       const status = new TurnStatus(options.tools?.length ?? 0, window)
+       this.diagnostics.set(session, status)
+-      this.starting.set(sessionId, controller)
++      this.starting.set(sessionId, { session, controller })
+       try {
+         const canonicalMessages = typeof session.deriveMessages === 'function' ? session.deriveMessages() : []
+         const persistedMessages = canonicalMessages.filter(message => message.role !== 'system' && message.role !== 'developer')
+         const sessionMessages = persistedMessages.length > 0 ? persistedMessages : options.messages
+-        active = await this.startTurn(options, sessionId, cwd, agent, controller, sessionMessages, status)
++        active = await this.startTurn(options, sessionId, session, cwd, agent, controller, sessionMessages, status)
+       } catch (error) {
+         const uncertain = error instanceof Error && error.message.includes('pending verification')
+         status.end(uncertain ? 'verification-required' : this.lifetime.signal.aborted ? 'disposed'
+@@ -587,6 +600,10 @@
+         this.starting.delete(sessionId)
+       }
+     } else {
++      if (active.owner.session !== session || active.owner.cwd !== cwd) {
++        await this.closeTurn(active, 'session-ended')
++        throw new Error('codex-plugin-dsh: session ownership changed during a tool call')
++      }
+       if (active.model !== options.model) {
+         throw new Error('codex-plugin-dsh: the model changed while an App Server dynamic tool call was pending')
+       }
+@@ -625,7 +642,7 @@
+         const previousCalls = previous.calls
+         const controller = new AbortController()
+         if (this.starting.has(sessionId)) throw new Error('codex-plugin-dsh: session is already starting')
+-        this.starting.set(sessionId, controller)
++        this.starting.set(sessionId, { session, controller })
+         try {
+           const agent = this.ctx.agents.get(options.sessionId)
+           if (agent === undefined) {
+@@ -639,6 +656,7 @@
+           const next = await this.startTurn(
+             options,
+             sessionId,
++            session,
+             cwd,
+             agent,
+             controller,
+@@ -882,6 +900,7 @@
+   private async startTurn(
+     options: GenerateOptions,
+     sessionId: string,
++    session: object,
+     cwd: string,
+     agent: Agent,
+     controller: AbortController,
+@@ -979,48 +998,66 @@
+       },
+     }
+     try {
+-      connection = await this.openConnection(
+-        cwd,
+-        signal,
+-        (method, params) => {
+-          if (method !== 'item/tool/call') return this.handleServerRequest(method, params, agent, signal)
++      const identity = { session, cwd, system: requestedSystemSignature, tools: toolSignature }
++      const cp = history.checkpoint
++      const cached = await this.idle.take(sessionId, cp && !cp.pendingCallId && !history.recoveryOnly &&
++        !history.toolOutput && !rebuilding && !history.injectItems.length
++        ? { ...identity, threadId: cp.threadId, turnId: cp.turnId } : undefined)
++      const route = cached?.route ?? new Route()
++      connection = cached?.connection
++      signal.throwIfAborted()
++      if (route.failed) throw new Error('idle connection closed during checkout')
++      route.target = {
++        observer,
++        request: async (method, params) => {
++          if (method !== 'item/tool/call') {
++            if (cached && (!turnId || params.turnId !== turnId || params.threadId !== threadId)) {
++              throw new Error('unbound request after connection reuse')
++            }
++            return this.handleServerRequest(method, params, agent, signal)
++          }
+           return events.request(codexDynamicToolCall(params, availableTools, names))
+         },
+-        observer,
+-      )
+-      await connection.initialize(signal)
+-      // A new App Server process needs the same policy even when it restores tools from disk.
+-      const threadConfig = {
+-        ...this.threadParams(options, cwd, await this.isolationConfig(connection, signal), names),
+-        toolSourcePolicy: { mode: 'dynamicOnly', version: 1, catalogSignature: toolSignature },
+-      }
+-      if (history.checkpoint !== undefined) {
+-        threadId = history.checkpoint.threadId
+-        // Every operation owns a fresh App Server subprocess. A checkpointed
+-        // thread is on disk, but it is not in this process's ThreadManager
+-        // until thread/resume hydrates it.
+-        const resumed = await connection.request('thread/resume', { ...threadConfig, threadId, excludeTurns: history.toolOutput === undefined }, signal)
+-        requireToolPolicy(resumed, toolSignature)
+-        if (object(resumed.thread, 'resumed thread').id !== threadId) {
+-          throw new Error('codex-plugin-dsh: App Server returned a different thread ID on resume')
+-        }
+-        // Anonymous turn/start.toolOutput cannot prove which call would receive it.
+-        if (history.toolOutput !== undefined) {
+-          history = await verifyOrRebuildHistory(
+-            history, resumed.thread, sessionMessages, resolveImageUrl, historyToolNames, CODEX_APP_SERVER_PROVIDER,
++      }
++      if (cached) {
++        threadId = cached.owner.threadId
++      } else {
++        connection = await this.openConnection(cwd, signal, route.request, route)
++        await connection.initialize(signal)
++        // A new App Server process needs the same policy even when it restores tools from disk.
++        const threadConfig = {
++          ...this.threadParams(options, cwd, await this.isolationConfig(connection, signal), names),
++          toolSourcePolicy: { mode: 'dynamicOnly', version: 1, catalogSignature: toolSignature },
++        }
++        if (history.checkpoint !== undefined) {
++          threadId = history.checkpoint.threadId
++          // After an idle miss the subprocess is fresh. A checkpointed
++          // thread is on disk, but it is not in this process's ThreadManager
++          // until thread/resume hydrates it.
++          const resumed = await connection.request('thread/resume', { ...threadConfig, threadId, excludeTurns: history.toolOutput === undefined }, signal)
++          requireToolPolicy(resumed, toolSignature)
++          if (object(resumed.thread, 'resumed thread').id !== threadId) {
++            throw new Error('codex-plugin-dsh: App Server returned a different thread ID on resume')
++          }
++          // Anonymous turn/start.toolOutput cannot prove which call would receive it.
++          if (history.toolOutput !== undefined) {
++            history = await verifyOrRebuildHistory(
++              history, resumed.thread, sessionMessages, resolveImageUrl, historyToolNames, CODEX_APP_SERVER_PROVIDER,
++            )
++          }
++        }
++        if (history.checkpoint === undefined) {
++          const threadResult = await connection.request(
++            'thread/start',
++            { ...threadConfig, ephemeral: false, dynamicTools: codexDynamicToolsWithNames(options.tools, names) },
++            signal,
+           )
+-        }
+-      }
+-      if (history.checkpoint === undefined) {
+-        const threadResult = await connection.request(
+-          'thread/start',
+-          { ...threadConfig, ephemeral: false, dynamicTools: codexDynamicToolsWithNames(options.tools, names) },
+-          signal,
+-        )
+-        requireToolPolicy(threadResult, toolSignature)
+-        const thread = object(threadResult.thread, 'thread result')
+-        threadId = string(thread.id, 'thread id')
+-      }
++          requireToolPolicy(threadResult, toolSignature)
++          const thread = object(threadResult.thread, 'thread result')
++          threadId = string(thread.id, 'thread id')
++        }
++      }
++      if (!connection) throw new Error('missing connection')
+       if (!threadId) throw new Error('codex-plugin-dsh: missing thread ID')
+       if (history.checkpoint === undefined && history.injectItems.length > 0) {
+         await connection.request('thread/inject_items', {
+@@ -1045,6 +1082,7 @@
+       )
+       let active!: ActiveCodexTurn
+       active = {
++        route, owner: { ...identity, threadId, turnId },
+         deadline,
+         toolCount: availableTools.size,
+         status,
+@@ -1117,7 +1155,11 @@
+       : new LlmError(pending
+         ? 'codex-plugin-dsh: DSH turn ended with a pending call; reconcile its result before retrying'
+         : 'codex-plugin-dsh: DSH turn ended', 'ABORTED')
+-    const closing = active.connection.close()
++    const ms = this.config.reuseIdleMs ?? 0
++    const parked = ms > 0 && !this.config.tcp && cause === 'completed' && !pending &&
++      !active.signal.aborted && !active.recoveryOnly && !active.failures &&
++      this.idle.park(active.sessionId, active.owner, active.route, active.connection, ms)
++    const closing = parked ? Promise.resolve() : active.connection.close()
+     active.controller.abort(closed)
+     active.events.fail(closed)
+     if (finalize) {
+@@ -1145,10 +1187,11 @@
+ 
+   /** Close an unfinished App Server turn after the owning DSH turn ends. */
+   closeSession(sessionId: string, turn?: number): void {
++    if (turn === undefined) this.idle.close(sessionId)
+     const current = this.sessionTurns.get(sessionId)
+     if (turn !== undefined && current !== undefined && current !== turn) return
+     this.sessionTurns.delete(sessionId)
+-    this.starting.get(sessionId)?.abort()
++    this.starting.get(sessionId)?.controller.abort()
+     const active = this.activeTurns.get(sessionId)
+     if (active !== undefined) this.closeInBackground(active, 'session-ended')
+   }
+@@ -1159,6 +1202,7 @@
+ 
+   /** Dispose every App Server process retained across DSH tool execution. */
+   async dispose(): Promise<void> {
++    this.idle.clear()
+     this.sessionTurns.clear()
+     this.lifetime.abort(new DOMException('codex-plugin-dsh: provider disposed', 'AbortError'))
+     const results = await Promise.allSettled([...this.connections].map(connection => connection.close()))
+diff --git a/src/index.ts b/src/index.ts
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -110,7 +110,7 @@
+ 
+ /** Register the adapter inside the existing DSH provider and session lifecycles. */
+ export function apply(ctx: Context, config: Config): void {
+-  const adapter = new CodexAppServerAdapter(ctx, resolvedConfig(config))
++  const adapter = new CodexAppServerAdapter(ctx, { ...resolvedConfig(config), reuseIdleMs: 30000 })
+   ctx.llm.registerAdapter([CODEX_APP_SERVER_PROVIDER], adapter)
+   ctx.effect(() => ctx.commands.register({
+     name: 'codex-usage',
+@@ -125,6 +125,7 @@
+       return { kind: 'success', text: adapter.diagnosticReport(invocation.agent.session) }
+     },
+   }), 'codex-plugin-dsh: status command')
++  ctx.on('session/disposed', session => adapter.releaseSession(String(session.header.id), session))
+   ctx.on('session/event', (session, event) => {
+     if (event.type === 'turn/start') adapter.beginSessionTurn(String(session.header.id), event.data.turn)
+     if (event.type === 'turn/end') adapter.closeSession(String(session.header.id), event.data.turn)
+diff --git a/src/idle.ts b/src/idle.ts
+new file mode 100644
+--- /dev/null
++++ b/src/idle.ts
+@@ -0,0 +1,81 @@
++import type { AppServerConnectionObserver, AppServerRequestHandler, CodexAppServerConnection } from './app-server.ts'
++
++// Keep only connection ownership between turns. Never retain the previous queue or approval handler.
++export interface Owner {
++  session: object
++  cwd: string
++  system: string
++  tools: string
++  threadId: string
++  turnId: string
++}
++
++export class Route implements AppServerConnectionObserver {
++  target?: { request: AppServerRequestHandler; observer: AppServerConnectionObserver }
++  failed = false
++  inflight = 0
++  onIdleFailure?: () => void
++
++  readonly request: AppServerRequestHandler = async (method, params) => {
++    if (!this.target) throw new Error('idle connection rejects requests')
++    this.inflight++
++    try { return await this.target.request(method, params) } finally { this.inflight-- }
++  }
++  notification: AppServerConnectionObserver['notification'] = event => this.target?.observer.notification(event)
++  failure = (error: Error): void => {
++    this.failed = true
++    this.target?.observer.failure(error)
++    this.onIdleFailure?.()
++  }
++}
++
++interface Entry {
++  owner: Owner
++  route: Route
++  connection: CodexAppServerConnection
++  timer: NodeJS.Timeout
++}
++
++export class IdleConnections {
++  private readonly entries = new Map<string, Entry>()
++
++  park(id: string, owner: Owner, route: Route, connection: CodexAppServerConnection, ms: number): boolean {
++    if (route.failed || route.inflight || this.entries.has(id)) return false
++    delete route.target
++    const expire = () => {
++      if (this.entries.get(id)?.route === route) this.close(id)
++    }
++    route.onIdleFailure = expire
++    this.entries.set(id, { owner, route, connection, timer: setTimeout(expire, ms).unref() })
++    return true
++  }
++
++  private remove(id: string) {
++    const entry = this.entries.get(id)
++    if (entry) {
++      clearTimeout(entry.timer)
++      delete entry.route.onIdleFailure
++      this.entries.delete(id)
++    }
++    return entry
++  }
++
++  async take(id: string, next?: Owner) {
++    const entry = this.remove(id)
++    if (!entry) return
++    const old = entry.owner
++    if (next && !entry.route.failed && old.session === next.session && old.cwd === next.cwd &&
++        old.system === next.system && old.tools === next.tools &&
++        old.threadId === next.threadId && old.turnId === next.turnId) return entry
++    await entry.connection.close()
++  }
++
++  close(id: string, session?: object): void {
++    if (session && this.entries.get(id)?.owner.session !== session) return
++    void this.remove(id)?.connection.close().catch(() => console.error('idle cleanup failed'))
++  }
++
++  clear(): void {
++    for (const id of this.entries.keys()) this.close(id)
++  }
++}
+diff --git a/tests/idle.spec.ts b/tests/idle.spec.ts
+new file mode 100644
+--- /dev/null
++++ b/tests/idle.spec.ts
+@@ -0,0 +1,78 @@
++import { expect, it, vi } from 'vitest'
++import type { CodexAppServerConnection } from '../src/app-server.ts'
++import { IdleConnections, Route } from '../src/idle.ts'
++
++function fixture() {
++  const owner = { session: {}, threadId: 't', turnId: 'u', system: 's', tools: 'x', cwd: 'a' }
++  const route = new Route()
++  const close = vi.fn(async () => {})
++  const connection = { close } as unknown as CodexAppServerConnection
++  const request = vi.fn(async () => ({}))
++  const notification = vi.fn()
++  route.target = { request, observer: { notification, failure: vi.fn() } }
++  return { owner, route, connection, request, notification, close }
++}
++
++it.each(['session', 'threadId', 'turnId', 'system', 'tools', 'cwd'])('rejects changed %s', async field => {
++  const pool = new IdleConnections()
++  const f = fixture()
++  expect(pool.park('a', f.owner, f.route, f.connection, 5000)).toBe(true)
++  const next = { ...f.owner, [field]: field === 'session' ? {} : 'changed' }
++  expect(await pool.take('a', next)).toBeUndefined()
++  expect(f.close).toHaveBeenCalledOnce()
++})
++
++it('rejects late requests and discards notifications while idle', async () => {
++  const pool = new IdleConnections()
++  const f = fixture()
++  pool.park('a', f.owner, f.route, f.connection, 5000)
++  f.route.notification({ method: 'item/completed', params: {} })
++  await expect(f.route.request('item/tool/call', {})).rejects.toThrow('idle')
++  expect(f.request).not.toHaveBeenCalled()
++  expect(f.notification).not.toHaveBeenCalled()
++  f.route.failure(new Error('connection lost'))
++  expect(f.close).toHaveBeenCalledOnce()
++  expect(await pool.take('a', f.owner)).toBeUndefined()
++})
++
++it('prevents concurrent claims and ignores stale callbacks after replacement', async () => {
++  const pool = new IdleConnections()
++  const a = fixture()
++  const b = fixture()
++  pool.park('a', a.owner, a.route, a.connection, 5000)
++  const expire = a.route.onIdleFailure!
++  const claims = await Promise.all([pool.take('a', a.owner), pool.take('a', a.owner)])
++  expect(claims.filter(Boolean)).toHaveLength(1)
++  pool.park('a', b.owner, b.route, b.connection, 5000)
++  expire()
++  pool.close('a', a.owner.session)
++  expect(b.close).not.toHaveBeenCalled()
++  pool.clear()
++  expect(b.close).toHaveBeenCalledOnce()
++})
++
++it('does not retain a connection with a pending request', async () => {
++  const pool = new IdleConnections()
++  const a = fixture()
++  const pending = a.route.request('item/tool/call', {})
++  expect(pool.park('a', a.owner, a.route, a.connection, 5000)).toBe(false)
++  await pending
++})
++
++it('reaps two isolated idle sessions exactly once', async () => {
++  vi.useFakeTimers()
++  try {
++    const pool = new IdleConnections()
++    const a = fixture()
++    const b = fixture()
++    pool.park('a', a.owner, a.route, a.connection, 50)
++    pool.park('b', b.owner, b.route, b.connection, 100)
++    await vi.advanceTimersByTimeAsync(51)
++    expect(a.close).toHaveBeenCalledOnce()
++    expect(b.close).not.toHaveBeenCalled()
++    pool.clear()
++    await vi.advanceTimersByTimeAsync(100)
++    expect(b.close).toHaveBeenCalledOnce()
++    expect(vi.getTimerCount()).toBe(0)
++  } finally { vi.useRealTimers() }
++})
+diff --git a/tests/cell-lifecycle.spec.ts b/tests/cell-lifecycle.spec.ts
+--- a/tests/cell-lifecycle.spec.ts
++++ b/tests/cell-lifecycle.spec.ts
+@@ -1,6 +1,6 @@
+ import { createServer } from 'node:http'
+ import { once } from 'node:events'
+-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
++import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+ import { tmpdir } from 'node:os'
+ import { dirname, join } from 'node:path'
+ import { Context } from '@deepseek-ai/cordis'
+@@ -12,8 +12,10 @@
+ 
+ // Loopback model and real CLI. Never wait on an ID from a previous context.
+ it.skipIf(!process.env.WIRE_MODEL_CATALOG || process.env.RUN_CODEX_WIRE !== '1')
+-.each(['control', 'steer', 'approval', 'both', 'next-turn'])('cell lifetime on %s', async scenario => {
++.each(['control', 'steer', 'approval', 'both', 'next-turn', 'reuse', 'expired', 'released', 'catalog', 'rollback', 'done'])('cell lifetime on %s', async scenario => {
+   const root = await mkdtemp(join(tmpdir(), 'dsh-cell-'))
++  const retain = scenario === 'reuse' || scenario === 'done'
++  const cross = !['control', 'steer', 'approval', 'both'].includes(scenario)
+   let n = -1
+   const outputs: string[] = []
+   const user = scenario === 'steer' || scenario === 'both'
+@@ -51,9 +53,12 @@
+     const item = n === 0 ? exec('store("key","ready")')
+       : n === 1 ? exec('// @exec: {"yield_time_ms": 1}\nawait new Promise(r=>setTimeout(r,2000)); text("probe-complete")')
+       : n === 2 ? exec('await tools.dsh__read_probe({}); text(load("key") ?? "absent")')
+-      : n === 3 && scenario !== 'next-turn' && cell ? { type: 'function_call', namespace: 'functions', name: 'wait',
++      : n === 3 && !cross && cell ? { type: 'function_call', namespace: 'functions', name: 'wait',
+         arguments: JSON.stringify({ cell_id: cell, yield_time_ms: 5000 }), call_id: 'probe3', id: 'fc3' }
+-      : n === 4 ? exec('text(load("key") ?? "absent")') : end
++      : n === 4 ? exec('text(load("key") ?? "absent")')
++      : n === 5 && retain && cell && outputs.at(-1)?.includes('ready') ? { type: 'function_call', namespace: 'functions', name: 'wait',
++        arguments: JSON.stringify({ cell_id: cell, yield_time_ms: 5000 }), call_id: 'probe5', id: 'fc5' }
++      : end
+     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+     for (const event of [
+       { type: 'response.created', response: { id } },
+@@ -83,41 +88,62 @@
+ stream_max_retries = 0
+ `)
+     await ctx.plugin(LocalSubprocessRuntime)
++    const session = { header: { id: sessionId, cwd: root }, deriveMessages: () => messages }
+     Object.assign(ctx, {
+       agents: { get: () => ({ id: sessionId }) },
+-      sessions: { get: () => ({ header: { id: sessionId, cwd: root }, deriveMessages: () => messages }) },
++      sessions: { get: () => session },
+     })
+     messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'probe' }] }))
+-    const adapter = new CodexAppServerAdapter(ctx, {
+-      executable: process.env.WIRE_CODEX_EXE ?? 'codex', env: { CODEX_HOME: root }, modelCacheMs: 0, catalogTimeoutMs: 10000,
++    const create = (reuseIdleMs: number) => new CodexAppServerAdapter(ctx, {
++      reuseIdleMs,
++      executable: process.env.WIRE_CODEX_EXE ?? 'codex', env: { CODEX_HOME: root, GIT_ALLOW_PROTOCOL: 'file' }, modelCacheMs: 0, catalogTimeoutMs: 10000,
+       turnTimeoutMs: 20000, disposeGraceMs: 3000, stderrMaxBytes: 4096, modelPageSize: 100,
+     })
++    let adapter = create(scenario === 'expired' ? 50 : scenario === 'next-turn' ? 0 : 30000)
++    let restricted = false
+     async function step() {
+       const asm = new BlockAssembler()
+       for await (const chunk of adapter.stream({
+         provider, model, sessionId, messages: [...messages], system: 'Use DSH tools only.',
+-        tools: [{ name: 'read_probe', description: 'Read marker', parameters: { type: 'object', properties: {} } }],
++        tools: [{ name: restricted ? 'other_probe' : 'read_probe', description: 'Read marker', parameters: { type: 'object', properties: {} } }],
+       })) asm.push(chunk)
+       messages.push(asm.message({ provider, model, replayState: asm.replayState }))
+       return asm
+     }
+     try {
++      adapter.beginSessionTurn(sessionId, 1)
+       const first = await step()
+       const call = first.blocks().find(b => b.type === 'tool-call')
+       if (call?.type !== 'tool-call') throw new Error('missing probe ' + outputs.join().slice(0,300))
++      expect(call.name).toBe('read_probe')
++      await appendFile(join(root, 'effect'), 'x')
+       messages.push(createToolResultMessage({ callId: call.id, content: [{ type: 'text', text: 'ok' }], isError: false }))
++      if (scenario === 'done') await new Promise(r => setTimeout(r, 2200))
+       // Reproduce the injected DSH notice at the adapter boundary without changing host permissions.
+       if (approval) messages.push(createUserMessage({ source: { kind: 'user-approval' }, content: [{ type: 'text', text: notice }] }))
+       if (user) messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'extra-user-marker' }] }))
+       expect((await step()).finish.kind).toBe('stop')
+-      if (scenario === 'next-turn') {
++      adapter.closeSession(sessionId, 1)
++      if (cross) {
++        adapter.beginSessionTurn(sessionId, 2)
++        if (scenario === 'expired') await new Promise(r => setTimeout(r, 150))
++        if (scenario === 'released') adapter.releaseSession(sessionId, session)
++        if (scenario === 'catalog') restricted = true
++        if (scenario === 'rollback') {
++          await adapter.dispose()
++          adapter = create(0)
++        }
+         messages.push(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: 'again' }] }))
+         expect((await step()).finish.kind).toBe('stop')
+       }
++      expect(await readFile(join(root, 'effect'), 'utf8')).toBe('x')
+       expect(outputs[0]).toMatch(/cell ID/)
+       expect(steered).toBe(user)
+       expect(notified).toBe(approval)
+-      if (scenario === 'next-turn') {
++      if (retain) {
++        expect(outputs[3]).toContain('ready')
++        expect(outputs[4]).toContain('probe-complete')
++      } else if (cross) {
+         expect(outputs[1]).toContain('ready')
+         expect(outputs.at(-1)).toContain('absent')
+       } else {

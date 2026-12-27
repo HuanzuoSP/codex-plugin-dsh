@@ -1,0 +1,134 @@
+[
+  {
+    "line": 83,
+    "utc": "2026-12-26T14:41:40.223Z",
+    "type": "custom_tool_call",
+    "item": null,
+    "tool": "exec",
+    "phase": null,
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  },
+  {
+    "line": 85,
+    "utc": "2026-12-26T14:41:40.238Z",
+    "type": "custom_tool_call_output",
+    "item": null,
+    "tool": null,
+    "phase": null,
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  },
+  {
+    "line": 140,
+    "utc": "2026-12-26T14:42:28.928Z",
+    "type": "function_call",
+    "item": null,
+    "tool": "wait",
+    "phase": null,
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  },
+  {
+    "line": 142,
+    "utc": "2026-12-26T14:42:28.949Z",
+    "type": "function_call_output",
+    "item": null,
+    "tool": null,
+    "phase": null,
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  },
+  {
+    "line": 144,
+    "utc": "2026-12-26T14:42:29.761Z",
+    "type": "item_completed",
+    "item": "DynamicToolCall",
+    "tool": "document_convert",
+    "phase": null,
+    "status": "completed",
+    "start_ms": 1798296146780,
+    "end_ms": 1798296149761
+  },
+  {
+    "line": 145,
+    "utc": "2026-12-26T14:42:30.781Z",
+    "type": "item_completed",
+    "item": "DynamicToolCall",
+    "tool": "document_convert",
+    "phase": null,
+    "status": "completed",
+    "start_ms": 1798296147767,
+    "end_ms": 1798296150781
+  },
+  {
+    "line": 148,
+    "utc": "2026-12-26T14:42:33.685Z",
+    "type": "item_completed",
+    "item": "DynamicToolCall",
+    "tool": "document_convert",
+    "phase": null,
+    "status": "completed",
+    "start_ms": 1798296148761,
+    "end_ms": 1798296153685
+  },
+  {
+    "line": 149,
+    "utc": "2026-12-26T14:42:34.077Z",
+    "type": "item_completed",
+    "item": "AgentMessage",
+    "tool": null,
+    "phase": "commentary",
+    "status": null,
+    "start_ms": 1798296151930,
+    "end_ms": 1798296154077
+  },
+  {
+    "line": 150,
+    "utc": "2026-12-26T14:42:34.079Z",
+    "type": "message",
+    "item": null,
+    "tool": null,
+    "phase": "commentary",
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  },
+  {
+    "line": 151,
+    "utc": "2026-12-26T14:42:34.704Z",
+    "type": "item_completed",
+    "item": "DynamicToolCall",
+    "tool": "document_convert",
+    "phase": null,
+    "status": "completed",
+    "start_ms": 1798296149769,
+    "end_ms": 1798296154704
+  },
+  {
+    "line": 152,
+    "utc": "2026-12-26T14:42:35.708Z",
+    "type": "item_completed",
+    "item": "DynamicToolCall",
+    "tool": "document_convert",
+    "phase": null,
+    "status": "completed",
+    "start_ms": 1798296150788,
+    "end_ms": 1798296155708
+  },
+  {
+    "line": 155,
+    "utc": "2026-12-26T14:43:30.986Z",
+    "type": "task_started",
+    "item": null,
+    "tool": null,
+    "phase": null,
+    "status": null,
+    "start_ms": null,
+    "end_ms": null
+  }
+]

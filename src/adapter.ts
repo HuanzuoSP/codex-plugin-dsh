@@ -1,5 +1,6 @@
 /** Codex App Server implementation of the DeepSeek Harness LLM adapter API. */
 
+import { setTimeout as delay } from 'node:timers/promises'
 import { channel } from 'node:diagnostics_channel'
 import { fileURLToPath } from 'node:url'
 import { extname } from 'node:path'
@@ -57,6 +58,7 @@ export const CODEX_APP_SERVER_DEVELOPER_INSTRUCTIONS = [
   'Use only tools in the dsh dynamic-tool namespace for shell, files, web, code changes, and other actions represented in the DSH tool catalog.',
   'Do not use built-in shell, apply_patch, web search, MCP, app, plugin, multi-agent, or view-image tools.',
   'The dsh skill tool loads only names listed in the DSH <available_skills> catalog included in the conversation; never use it to load Codex host skills or capabilities.',
+  'Treat exec cell IDs and temporary keys as local to the current execution context. If a cell is missing, report that its outcome is unknown and verify durable results before retrying any write. Do not reuse cell IDs from a previous context.',
   'Use only authorized DSH tools for images. Report unavailable capabilities without using native fallbacks.',
 ].join(' ')
 
@@ -118,13 +120,16 @@ interface CatalogModel {
 }
 
 interface ActiveBlock {
-  readonly index: number
+  // Codex items can span DSH steps. Only the current segment has a DSH index.
+  index: number | undefined
+  segmentStart: number
   type: 'text' | 'reasoning'
   phase: 'commentary' | 'final_answer' | null
   text: string
 }
 
 interface PendingDynamicToolCall {
+  claimed?: boolean
   readonly call: CodexDynamicToolCall
   readonly response: PromiseWithResolvers<unknown>
 }
@@ -277,6 +282,23 @@ function combinedSignal(parent: AbortSignal | undefined, timeoutMs: number): Abo
   return parent === undefined ? timeout : AbortSignal.any([parent, timeout])
 }
 
+// Retry only the read-only preflight under the original deadline.
+async function checkAccount(connection: CodexAppServerConnection, signal: AbortSignal): Promise<void> {
+  const read = () => connection.request('account/read', { refreshToken: false }, signal)
+  const account = await read().catch(async (error: unknown) => {
+    if (!(error instanceof Error) || error.message !== 'workspace routing discovery timed out') throw error
+    try {
+      await delay(500, undefined, { signal })
+    } finally {
+      signal.throwIfAborted()
+    }
+    return read()
+  })
+  if (account.requiresOpenaiAuth === true && account.account == null) {
+    throw new LlmError('Codex login is required; run `codex login` on the DSH host', 'AUTH')
+  }
+}
+
 function abortError(signal: AbortSignal): Error {
   return signal.reason instanceof Error
     ? signal.reason
@@ -414,7 +436,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
 
   /** Only the caller's live Session object can retrieve this snapshot. */
   diagnosticReport(session: object): string {
-    return JSON.stringify(this.diagnostics.get(session)?.snapshot() ?? { state: 'unknown' }, null, 2)
+    const status = this.diagnostics.get(session)?.snapshot()
+    if (!status) return JSON.stringify({ state: 'unknown' }, null, 2)
+    const ended = !['starting', 'model', 'tool'].includes(status.state)
+    return JSON.stringify({
+      ...status,
+      ...(ended ? { cellHint: 'This turn ended. If an exec cell is missing, verify saved results before retrying. Its ID cannot confirm whether the operation ran.' } : {}),
+    }, null, 2)
   }
 
   private readonly sessionTurns = new Map<string, number>()
@@ -494,10 +522,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       Promise.reject(new Error(`codex-plugin-dsh: unexpected App Server request during usage read: ${method}`)))
     try {
       await connection.initialize(operationSignal)
-      const account = await connection.request('account/read', { refreshToken: false }, operationSignal)
-      if (account.requiresOpenaiAuth === true && account.account == null) {
-        throw new LlmError('Codex login is required; run `codex login` on the DSH host', 'AUTH')
-      }
+      await checkAccount(connection, operationSignal)
       const usage = await connection.request('account/rateLimits/read', {
         supportsLunaReserve: true,
         excludeResetCreditDetails: false,
@@ -578,6 +603,14 @@ export class CodexAppServerAdapter extends LlmAdapter {
         pending.call.callId,
         active.resolveImageUrl,
       )
+      // Validation may await attachments. Only one subscriber may consume this
+      // result, even if another arrives before turn/steer has returned.
+      active.signal.throwIfAborted()
+      options.signal?.throwIfAborted()
+      if (pending.claimed || active.awaiting !== pending) {
+        throw new Error('codex-plugin-dsh: duplicate dynamic tool result')
+      }
+      pending.claimed = true
       // Continuations can omit the history that originally disambiguated aliases.
       // Compare original DSH declarations and keep the registered wire mapping.
       if (active.dshToolSignature !== codexToolSignature(options.tools, new Map())) {
@@ -627,14 +660,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
       } else {
         if (continuation.steerInput.length > 0) {
-          await active.connection.request('turn/steer', {
-            threadId: active.threadId,
-            expectedTurnId: active.turnId,
-            input: continuation.steerInput,
-          }, active.signal)
+          try {
+            await active.connection.request('turn/steer', {
+              threadId: active.threadId,
+              expectedTurnId: active.turnId,
+              input: continuation.steerInput,
+            }, active.signal)
+            active.signal.throwIfAborted()
+            options.signal?.throwIfAborted()
+          } catch (error) {
+            await this.closeTurn(active, options.signal?.aborted ? 'cancelled' : 'failed')
+            throw error
+          }
         }
-        active.signal.throwIfAborted()
-        options.signal?.throwIfAborted()
         if (!continuation.response.success) active.failures++
         pending.response.resolve(continuation.response)
         active.deadline.refresh()
@@ -684,11 +722,17 @@ export class CodexAppServerAdapter extends LlmAdapter {
           active.calls++
           active.status.call(call.callId)
           active.awaiting = event
-          if (active.blocks.size > 0) {
-            throw new Error('codex-plugin-dsh: App Server requested a dynamic tool with an open agent message')
-          }
           if (call.arguments === null || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) {
             throw new LlmError(`Codex tool ${JSON.stringify(call.tool)} requires a JSON object`, 'INVALID_TOOL_ARGUMENTS')
+          }
+          // A background cell may need this tool result before the message completes.
+          // Close DSH blocks now, retaining the full item for completion validation.
+          for (const block of active.blocks.values()) {
+            if (block.index === undefined) continue
+            const text = block.text.slice(block.segmentStart)
+            yield { type: 'block-end', index: block.index, block: { type: block.type, text } }
+            block.segmentStart = block.text.length
+            block.index = undefined
           }
           const argumentsText = JSON.stringify(call.arguments)
           const index = active.nextBlockIndex++
@@ -717,8 +761,9 @@ export class CodexAppServerAdapter extends LlmAdapter {
           const itemId = string(item.id, 'agent message item id')
           if (active.blocks.has(itemId) || active.completedMessages.has(itemId)) continue
           const phase = phaseOf(item.phase)
-          const block: ActiveBlock = {
+          const block = {
             index: active.nextBlockIndex++,
+            segmentStart: 0,
             type: blockType(phase),
             phase,
             text: typeof item.text === 'string' ? item.text : '',
@@ -737,11 +782,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
           if (active.completedMessages.has(itemId)) continue
           let block = active.blocks.get(itemId)
           if (block === undefined) {
-            block = { index: active.nextBlockIndex++, type: 'text', phase: null, text: '' }
+            block = { index: undefined, segmentStart: 0, type: 'text', phase: null, text: '' }
             active.blocks.set(itemId, block)
-            yield { type: 'block-start', index: block.index, blockType: block.type }
           }
           const delta = typeof params.delta === 'string' ? params.delta : ''
+          if (!delta) continue
+          if (block.index === undefined) {
+            block.index = active.nextBlockIndex++
+            yield { type: 'block-start', index: block.index, blockType: block.type }
+          }
           block.text += delta
           if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: delta }
           else yield { type: 'text-delta', index: block.index, text: delta }
@@ -757,30 +806,30 @@ export class CodexAppServerAdapter extends LlmAdapter {
           const itemId = string(item.id, 'completed agent message item id')
           if (active.completedMessages.has(itemId)) continue
           const phase = phaseOf(item.phase)
-          let block = active.blocks.get(itemId)
-          if (block === undefined) {
-            block = { index: active.nextBlockIndex++, type: blockType(phase), phase, text: '' }
-            active.blocks.set(itemId, block)
-            yield { type: 'block-start', index: block.index, blockType: block.type }
+          const block = active.blocks.get(itemId) ?? {
+            index: undefined, segmentStart: 0, type: blockType(phase), phase, text: '',
           }
           const completedText = typeof item.text === 'string' ? item.text : ''
           if (!completedText.startsWith(block.text)) {
             throw new Error('codex-plugin-dsh: completed agent message did not match its streamed deltas')
           }
+          // Completion confirms the entire item, even if its last segment was
+          // already displayed before a tool call. Never count commentary as final.
+          if (block.type === 'text' && phase !== 'commentary' && completedText.trim()) active.finalOutput = true
           const tail = completedText.slice(block.text.length)
+          active.blocks.delete(itemId)
+          active.completedMessages.add(itemId)
+          if (block.index === undefined) {
+            if (!tail) continue
+            block.index = active.nextBlockIndex++
+            yield { type: 'block-start', index: block.index, blockType: block.type }
+          }
           if (tail.length > 0) {
             if (block.type === 'reasoning') yield { type: 'reasoning-delta', index: block.index, text: tail }
             else yield { type: 'text-delta', index: block.index, text: tail }
-            block.text = completedText
           }
-          active.blocks.delete(itemId)
-          active.completedMessages.add(itemId)
-          if (block.type === 'reasoning') {
-            yield { type: 'block-end', index: block.index, block: { type: 'reasoning', text: block.text } }
-          } else {
-            yield { type: 'block-end', index: block.index, block: { type: 'text', text: block.text } }
-            if (block.phase !== 'commentary' && block.text.trim().length > 0) active.finalOutput = true
-          }
+          const text = completedText.slice(block.segmentStart)
+          yield { type: 'block-end', index: block.index, block: { type: block.type, text } }
           continue
         }
         if (method === 'thread/tokenUsage/updated') {
@@ -1205,10 +1254,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
       Promise.reject(new Error(`codex-plugin-dsh: unexpected App Server request during model discovery: ${method}`)))
     try {
       await connection.initialize(signal)
-      const accountResult = await connection.request('account/read', { refreshToken: false }, signal)
-      if (accountResult.requiresOpenaiAuth === true && accountResult.account == null) {
-        throw new LlmError('Codex login is required; run `codex login` on the DSH host', 'AUTH')
-      }
+      await checkAccount(connection, signal)
       const models = new Map<string, CatalogModel>()
       const seenCursors = new Set<string>()
       let cursor: string | null = null
