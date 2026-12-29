@@ -197,7 +197,8 @@ const toolDiagnostics = channel('codex-plugin-dsh.tool-turn')
 type CloseCause = 'completed' | 'failed' | 'session-ended' | 'disposed' | 'cancelled' | 'timeout' | 'connection-lost'
 
 interface ActiveCodexTurn {
-  readonly deadline: NodeJS.Timeout
+  readonly resetDeadline: (ms: number) => number
+  deadlineAt: number
   readonly toolCount: number
   readonly status: TurnStatus
   readonly recoveryOnly: boolean
@@ -675,7 +676,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (!continuation.response.success) active.failures++
         pending.response.resolve(continuation.response)
-        active.deadline.refresh()
+        active.deadlineAt = active.resetDeadline(this.config.turnTimeoutMs)
         active.status.reply(continuation.response.success)
         delete active.awaiting
         active.nextBlockIndex = 0
@@ -733,6 +734,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
             yield { type: 'block-end', index: block.index, block: { type: block.type, text } }
             block.segmentStart = block.text.length
             block.index = undefined
+          }
+          // job_output starts its wait after dispatch. Its default cap equals
+          // the entire model deadline. Reserve bounded time for DSH to persist
+          // and return the receipt, without shortening an existing deadline.
+          if (call.tool === 'job_output') {
+            const args = recordValue(call.arguments)
+            const wait = args.timeout_ms === undefined ? 30_000 : args.timeout_ms
+            if (args.wait === true && typeof wait === 'number' && Number.isFinite(wait) && wait > 0) {
+              const budget = Math.min(wait, 600_000) + 15_000
+              if (budget > active.deadlineAt - performance.now()) {
+                active.deadlineAt = active.resetDeadline(budget)
+              }
+            }
           }
           const argumentsText = JSON.stringify(call.arguments)
           const index = active.nextBlockIndex++
@@ -897,9 +911,16 @@ export class CodexAppServerAdapter extends LlmAdapter {
       this.lifetime.signal,
     ])
     signal.throwIfAborted()
-    const deadline = setTimeout(() => {
+    let deadline: NodeJS.Timeout | undefined
+    const expire = () => {
       timeout.abort(new LlmError('codex-plugin-dsh: timed out waiting for the next tool result or final answer', 'TIMEOUT'))
-    }, this.config.turnTimeoutMs).unref()
+    }
+    const resetDeadline = (ms: number) => {
+      clearTimeout(deadline)
+      deadline = setTimeout(expire, ms).unref()
+      return performance.now() + ms
+    }
+    const deadlineAt = resetDeadline(this.config.turnTimeoutMs)
     signal.addEventListener('abort', () => clearTimeout(deadline), { once: true })
     const imageUrls = new Map<string, Promise<string>>()
     const resolveImageUrl = (attachment: ImageAttachmentRef): Promise<string> => {
@@ -1045,7 +1066,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
       )
       let active!: ActiveCodexTurn
       active = {
-        deadline,
+        resetDeadline,
+        deadlineAt,
         toolCount: availableTools.size,
         status,
         recoveryOnly: history.recoveryOnly === true,
