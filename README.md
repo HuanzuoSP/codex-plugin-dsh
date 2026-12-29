@@ -70,6 +70,7 @@ dsh plugin --profile web add github:HuanzuoSP/codex-plugin-dsh
 - `executable` 可填绝对路径。Windows 桌面进程可能使用与终端不同的 `PATH`，详见 [Windows 部署与排查](docs/deployment-windows.md)。
 - `env` 用于覆盖子进程环境变量。不要把凭据写入提交到仓库的配置文件。
 - `turnTimeoutMs` 从回合启动时计时，每次收到匹配的工具结果后重新计时。默认单次等待上限为 10 分钟。
+- 当 `job_output` 指定 `wait: true` 时，插件为查询保留请求等待时长（缺省 30 秒，最多按 600 秒计算）加 15 秒的回执处理时间。仅在剩余时间不足时延长，收到匹配回执后恢复常规期限。
 
 ## 工具、图片与上下文
 

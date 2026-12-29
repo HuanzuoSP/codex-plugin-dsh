@@ -8,7 +8,7 @@ import { expect, it, vi } from 'vitest'
 import { codexToolSignature } from '../src/tools.ts'
 import { CodexAppServerAdapter, CODEX_APP_SERVER_PROVIDER } from '../src/adapter.ts'
 
-function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyReply = 'ok') {
+function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyReply = 'ok', turnTimeoutMs = 30000) {
   const stdin = new PassThrough()
   const stdout = new PassThrough()
   const write = vi.spyOn(stdin, 'write')
@@ -22,9 +22,9 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   const send = (frame: object) => stdout.write(JSON.stringify({ jsonrpc: '2.0', ...frame }) + '\n')
   let recordedTurns: unknown[] = []
   let wireTool = tool
-  const call = (id: number) => send({
+  const call = (id: number, args: object = {}) => send({
     id, method: 'item/tool/call',
-    params: { threadId: 't', turnId: 'u', callId: String(id), namespace: 'dsh', tool: wireTool, arguments: {} },
+    params: { threadId: 't', turnId: 'u', callId: String(id), namespace: 'dsh', tool: wireTool, arguments: args },
   })
   const approval = vi.fn(({ signal }: { signal: AbortSignal }) =>
     new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })))
@@ -42,7 +42,7 @@ function fixture(tool = 'bash', resumedThreadId = 't', autoCall = true, policyRe
   })
   const adapter = new CodexAppServerAdapter(ctx, {
     executable: 'codex', env: {}, modelCacheMs: 0, catalogTimeoutMs: 5000,
-    turnTimeoutMs: 30000, disposeGraceMs: 100, stderrMaxBytes: 1024, modelPageSize: 100,
+    turnTimeoutMs, disposeGraceMs: 100, stderrMaxBytes: 1024, modelPageSize: 100,
   })
   stdin.on('data', chunk => {
     if (!chunk.length) return
@@ -992,5 +992,78 @@ it('denies a new computer action during recovery of an interrupted multi-step ca
     expect(f.write.mock.calls.some(([data]) => String(data).includes('Tools disabled during recovery'))).toBe(true)
   } finally {
     await f.cleanup()
+  }
+})
+
+it('keeps a 600s job_output poll live through dispatch and returns its receipt exactly once', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  const f = fixture('job_output', 't', true, 'ok', 600000)
+  try {
+    await f.start()
+    const next = f.start(true)
+    await tick()
+    await vi.advanceTimersByTimeAsync(3900)
+    f.call(2, { job_id: 'probe', wait: true, timeout_ms: 600000 })
+    await next
+    await vi.advanceTimersByTimeAsync(602300)
+    expect(f.terminate).not.toHaveBeenCalled()
+    const resumed = f.start(2, undefined, 'stop')
+    await tick()
+    await vi.advanceTimersByTimeAsync(16000)
+    expect(f.terminate).not.toHaveBeenCalled()
+    f.finishReply()
+    await resumed
+    const frames = f.write.mock.calls.filter(([raw]) => String(raw).trim()).map(([raw]) => JSON.parse(String(raw)))
+    expect(frames.filter(x => x.id === 2 && x.result?.success)).toHaveLength(1)
+    expect(frames.filter(x => x.method === 'turn/start')).toHaveLength(1)
+  } finally {
+    await f.cleanup()
+    vi.useRealTimers()
+  }
+})
+
+it.each([
+  ['job_output', { wait: true, timeout_ms: 999999999 }, 615000],
+  ['job_output', { wait: true }, 45000],
+  ['job_output', { wait: true, timeout_ms: 1 }, 30000],
+  ['job_output', { wait: false, timeout_ms: 600000 }, 30000],
+  ['job_output', { wait: true, timeout_ms: -1 }, 30000],
+  ['bash', { wait: true, timeout_ms: 600000 }, 30000],
+] as const)('bounds %s %j at %i ms', async (tool, args, limit) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  const f = fixture(tool)
+  try {
+    await f.start()
+    const next = f.start(true)
+    await tick()
+    f.call(2, args)
+    await next
+    await vi.advanceTimersByTimeAsync(limit - 1)
+    expect(f.terminate).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(1)
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+    vi.useRealTimers()
+  }
+})
+
+it('cancels an extended job poll immediately and clears its timer', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  const f = fixture('job_output')
+  try {
+    await f.start()
+    const next = f.start(true)
+    await tick()
+    f.call(2, { wait: true, timeout_ms: 600000 })
+    await next
+    f.signal.abort()
+    await tick()
+    expect(f.terminate).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(615001)
+    expect(f.terminate).toHaveBeenCalledOnce()
+  } finally {
+    await f.cleanup()
+    vi.useRealTimers()
   }
 })

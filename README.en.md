@@ -70,6 +70,7 @@ By default, DSH looks up `codex` on the subprocess environment’s `PATH`. To se
 - `executable` accepts an absolute path. On Windows, the desktop process may have a different `PATH` from your terminal. See the [Windows deployment guide](docs/deployment-windows.md).
 - `env` overrides child process environment variables. Keep credentials out of version-controlled configuration files.
 - `turnTimeoutMs` starts at turn setup and resets after each matching tool result. The default limit for a single wait is 10 minutes.
+- For `job_output` with `wait: true`, the adapter reserves the requested wait (default 30 seconds, capped at 600 seconds) plus 15 seconds for receipt processing. It only extends a shorter remaining deadline. A matching receipt restores the normal timeout.
 
 ## Tools, images, and context
 
